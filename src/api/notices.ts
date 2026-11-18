@@ -82,7 +82,7 @@ export function parseRootNotice(content: string): RootNotice | undefined {
 export type JobNotice = { name: string; header: string; text: string };
 
 const JOB_LABEL = /^\[Job (\S+) · (.+)\] This comes from a background job, not from the user\.$/;
-const JOB_GUIDANCE = `Your answer reaches the front only if its first line starts with "NEEDS USER"; start it that way only when the user must decide or act. Manage the job with the job tool when it is done.`;
+const JOB_GUIDANCE = `Your answer to this job stays with you unless its first line starts with "NEEDS USER"; start it that way only when the user must decide or act. News the user would want to hear now (money moved, something finished, broke or changed for them) you relay with post_update, which reaches the front directly. A wake with no news needs neither. Manage the job with the job tool when it is done.`;
 // A front hears a job only when its creator named it in `notify`.
 const JOB_FRONT_GUIDANCE =
   "The job's creator asked for you to hear this. Act on it only within what the user already authorized, and tell the user only what they need from it.";
