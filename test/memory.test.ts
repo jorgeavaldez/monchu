@@ -156,6 +156,73 @@ describe("memory", () => {
     }
   });
 
+  it("pushes the memory edits a codemode script makes, beside other uncommitted changes", async () => {
+    const value = await setup();
+    value.registry.install(createMemory(value.directory));
+    const plugins = new Plugins({
+      home: value.directory,
+      report: (warning) => value.reports.push(warning),
+      vault: value.vault,
+      models: value.models,
+      saveSettings: async () => {},
+    });
+    const loaded = (await plugins.load({ ...defaultConfig(), plugins: { classifier: null } })).use({
+      tools: new Set(),
+      tasks: new Set(),
+    });
+    for (const extension of loaded.bundled.filter(({ name }) => name === "monchu.jj"))
+      value.registry.install(extension);
+    const jj = (...argv: string[]) =>
+      execFileSync("jj", argv, { cwd: value.directory, encoding: "utf8" });
+    const remote = join(value.directory, "remote.git");
+    execFileSync("git", ["init", "--bare", "--quiet", remote]);
+    await writeFile(
+      join(value.directory, ".gitignore"),
+      "*.sqlite*\nconfig.json\n.gitignore\nremote.git/\n",
+    );
+    jj("git", "init", ".");
+    jj("config", "set", "--repo", "user.name", "Monchu Test");
+    jj("config", "set", "--repo", "user.email", "test@example.com");
+    jj("git", "remote", "add", "origin", remote);
+    await writeFile(join(value.directory, "seed.txt"), "seed\n");
+    jj("commit", "-m", "seed");
+    jj("bookmark", "set", "main", "-r", "@-");
+    jj("git", "push", "--bookmark", "main");
+    // Someone else's edits sit uncommitted in the home, as they did when script edits were stranded.
+    await writeFile(join(value.directory, "other.txt"), "someone else's edit\n");
+    route(
+      value.faux,
+      callTools({
+        script: {
+          tool: "codemode",
+          args: {
+            code: `return [await tools.memory({ action: "add", file: "user", entry: "Likes tea" }), await tools.memory({ action: "add", file: "memory", entry: "Ask first" })].join("\\n");`,
+          },
+        },
+      }),
+    );
+    const { harness, root } = await open(value);
+    try {
+      await (await root.submit({ type: "input", content: "script" }, context)).wait(context);
+      const [result] = await toolResults(root);
+      expect(textOf(result)).toMatch(
+        /Changed\. user usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}\\nChanged\. memory usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}/,
+      );
+      const git = (...argv: string[]) =>
+        execFileSync("git", ["--git-dir", remote, ...argv], { encoding: "utf8" });
+      expect(git("show", "main:memories/USER.md")).toBe("Likes tea\n");
+      expect(git("show", "main:memories/MEMORY.md")).toBe("Ask first\n");
+      expect(git("log", "--format=%s", "main").trim().split("\n")).toEqual([
+        "memory: add in memories/MEMORY.md",
+        "memory: add in memories/USER.md",
+        "seed",
+      ]);
+      expect(jj("diff", "--name-only", "-r", "@").trim()).toBe("other.txt");
+    } finally {
+      await harness.close(context);
+    }
+  });
+
   it("rejects ambiguous/missing matches, separator entries, and overflow without changing the file", async () => {
     const value = await setup();
     value.registry.install(createMemory(value.directory));

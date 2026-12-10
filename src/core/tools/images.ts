@@ -53,9 +53,10 @@ export function imageBudget(budget = IMAGE_BUDGET_BYTES): HookRegistration[] {
       },
     }),
     hook(ToolTask, {
-      afterTool: (_call, result, api): ToolExecutionResult | undefined => {
+      afterTool: (call, result, api): ToolExecutionResult | undefined => {
         const output = result.output;
-        if (output === undefined) return undefined;
+        // A nested call's images go to the script that made it, not the model.
+        if (output === undefined || call.parent !== undefined) return undefined;
         const adding = output.reduce(
           (sum, part) => sum + (part.type === "image" ? part.data.length : 0),
           0,

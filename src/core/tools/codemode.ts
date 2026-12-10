@@ -13,9 +13,13 @@ import {
   defineDoc,
   defineExtension,
   defineTool,
+  ToolTask,
+  type Agent,
   type ToolDiagnostic,
   type ToolExecutionApi,
   type ToolExecutionResult,
+  type ToolHookCall,
+  type ToolHooks,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { isScriptExtension, rankDocuments, toolDocument } from "./tool-search.ts";
@@ -52,6 +56,19 @@ function resultText(
     .filter((diagnostic) => diagnostic.severity === "error")
     .map((diagnostic) => diagnostic.message);
   return [text, ...errors].filter((part) => part !== "").join("\n");
+}
+
+/** The `ToolTask` hooks of the conversation's extensions, in order: those Durable runs around a model-issued call. */
+function toolHooks(agent: Agent): Partial<ToolHooks>[] {
+  return agent.extensions.flatMap((extension) =>
+    (extension.hooks ?? []).flatMap((registration) =>
+      registration.task === ToolTask.definition.name ? [registration.handlers] : [],
+    ),
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** What a script sees of a tool: tools resolve to their text output. */
@@ -117,9 +134,10 @@ function discovery(tools: readonly ToolRegistration[]): CodemodeTool[] {
 /**
  * Runs model-written JavaScript in Pi's QuickJS sandbox. Scripts call this conversation's other tools as
  * `await tools.<name>(args)`. Nested calls run inside this one Durable tool call: they share its task, cancellation and
- * committed result, and are not separate tool tasks. Scripts also reach the tools of deferred groups the conversation has
- * not loaded, without declaring them to the model. A failed script does not undo earlier calls, so this tool is not
- * replayed after a crash.
+ * committed result, and are not separate tool tasks. They still pass the `ToolTask` hooks, as Durable's nested calls do,
+ * with `call.parent` set: plugin guards and result handlers, such as the jj plugin's memory delivery, see every call.
+ * Scripts also reach the tools of deferred groups the conversation has not loaded, without declaring them to the model.
+ * A failed script does not undo earlier calls, so this tool is not replayed after a crash.
  */
 export const Codemode = defineExtension({
   name: "monchu.codemode",
@@ -144,19 +162,43 @@ export const Codemode = defineExtension({
           .flatMap((extension) => extension.tools ?? [])
           .filter((tool) => !offered.has(tool.name));
         const callable = [...agent.tools.filter((tool) => tool.name !== NAME), ...deferred];
+        const hooks = toolHooks(agent);
+        const parent = { taskId: api.taskId, callId: api.callId };
         const tools: CodemodeTool[] = callable.map((tool) => ({
           name: tool.name,
           description: tool.description,
           execute: async (args, { signal }) => {
             if (!isJsonObject(args)) throw new Error(`${tool.name} expects an object argument`);
             const callId = `${api.callId}/${++calls}`;
-            // pi-ai types the validated arguments as `any`; the tool's own execute narrows them.
-            const validated: unknown = validateToolArguments(tool, {
+            const nestedContext = withAbortSignal(
+              AbortSignal.any([signal, controller.signal]),
+              context,
+            );
+            // As Durable's tool task: validate, let `beforeTool` block or replace the arguments, validate again.
+            let call: ToolHookCall = {
               type: "toolCall",
               id: callId,
               name: tool.name,
               arguments: args,
-            });
+              parent,
+            };
+            validateToolArguments(tool, call);
+            for (const hook of hooks) {
+              if (hook.beforeTool === undefined) continue;
+              let decision: Awaited<ReturnType<ToolHooks["beforeTool"]>>;
+              try {
+                decision = await hook.beforeTool(call, api, nestedContext);
+              } catch (error) {
+                nestedContext.abortSignal?.throwIfAborted();
+                throw new Error(`Tool call blocked: ${errorMessage(error)}`, { cause: error });
+              }
+              if (decision?.block !== undefined)
+                throw new Error(`Tool call blocked: ${decision.block}`);
+              if (decision?.arguments !== undefined)
+                call = { ...call, arguments: decision.arguments };
+            }
+            // pi-ai types the validated arguments as `any`; the tool's own execute narrows them.
+            const validated: unknown = validateToolArguments(tool, call);
             let output = "";
             const diagnostics: ToolDiagnostic[] = [];
             // Nested calls see a distinct call ID and keep their running output, diagnostics and details local.
@@ -181,11 +223,16 @@ export const Codemode = defineExtension({
                 return typeof value === "function" ? value.bind(target) : value;
               },
             });
-            const result = await tool.execute(
-              validated,
-              nested,
-              withAbortSignal(AbortSignal.any([signal, controller.signal]), context),
-            );
+            let result = await tool.execute(validated, nested, nestedContext);
+            for (const hook of hooks) {
+              if (hook.afterTool === undefined) continue;
+              try {
+                result = (await hook.afterTool(call, result, api, nestedContext)) ?? result;
+              } catch {
+                // As in Durable, a failing `afterTool` leaves the result as it was.
+                nestedContext.abortSignal?.throwIfAborted();
+              }
+            }
             const text = resultText(result, output, diagnostics);
             if (result.isError) throw new Error(text);
             return text;
