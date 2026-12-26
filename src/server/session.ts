@@ -506,10 +506,10 @@ export const sessionFacet = (monchu: Monchu): Facet<Principal> =>
       return {
         notices,
         inbox,
-        reply: ({ id, message, requestId, whenBusy, attachments }) =>
-          done(front().reply(id, message, requestId, whenBusy, attachments)),
-        submit: ({ message, requestId, whenBusy, attachments }) =>
-          done(front().submit(message, requestId, whenBusy, attachments)),
+        reply: ({ id, message, requestId, whenBusy, attachments, onAbort }) =>
+          done(front().reply(id, message, requestId, whenBusy, attachments, onAbort)),
+        submit: ({ message, requestId, whenBusy, attachments, onAbort }) =>
+          done(front().submit(message, requestId, whenBusy, attachments, onAbort)),
         messageWorker: ({ worker, message, requestId, whenBusy, attachments }) =>
           done(front().messageWorker(worker, message, requestId, whenBusy, attachments)),
         upload: (chunk) => front().upload(chunk),

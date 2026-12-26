@@ -152,7 +152,7 @@ A worker's result reaches the parent as a labelled follow-up input, so the front
 While the front is busy, the report queues until its current answer, then starts one turn; it never lands between a tool call and its result. A busy worker parent (a worker running sub-workers) is often waiting on that report, so it steers that run instead, placed after its current tool round.
 An idle worker parent wakes on it, but its ordinary answer to a helper-only wake stays local. The worker chooses what its own parent hears by calling `post_update`, which delivers directly without an extra turn to request it. A final answer starting with `NEEDS USER` also escalates a decision or action; failures always report. An outstanding direct ask answered in the same run still gets its automatic final report. Empty answers send no report.
 Workers can call `post_update` for progress worth hearing before they finish; it reaches the parent the same way, and a newer update withdraws one still queued (at most one queued update per worker).
-Stopping the front withdraws your queued messages, which return to the editor. What others queued (reports, updates, job results, other roots, system notices) stays and starts the front's next turn, as it does after a run that failed.
+Stopping the front withdraws your queued messages, which return to the editor. What others queued (reports, updates, job results, other roots, system notices, and messages a client sent for someone else with `onAbort: "keep"`, as a chat bridge does) stays and starts the front's next turn, as it does after a run that failed.
 Non-fatal runtime failures appear as `system · warning` and are logged under `logs/`.
 
 ### Home check

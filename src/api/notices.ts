@@ -3,6 +3,9 @@ import { UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 /** What input does when it reaches a busy conversation: steer the current run, or wait for it to finish. */
 export type WhenBusy = "steer" | "followUp";
 
+/** What stopping the front does with a queued message: hand it back to whoever stopped it, or leave it to be answered. */
+export type OnAbort = "withdraw" | "keep";
+
 /** A worker report or progress update as the parent receives it: follow-up input that gives the front a turn. */
 export type WorkerNotice = {
   name: string;

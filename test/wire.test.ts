@@ -1,11 +1,13 @@
 import { createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { memberNames, type Contract, type Message } from "@earendil-works/chord";
+import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { UPLOAD_CHUNK_BYTES } from "../src/api/attachments.ts";
 import { connectRemote, OUTDATED_CORE } from "../src/api/connect.ts";
 import { Root, Session, type Principal } from "../src/api/contract.ts";
+import { shortId } from "../src/api/ids.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { MemoryStore } from "../src/core/secrets/vault.ts";
 import { openCoreHost, type CoreHost } from "../src/server/host.ts";
@@ -53,7 +55,12 @@ async function openCore() {
       },
     },
   });
-  route(value.faux, (request) => fauxAssistantMessage(`echo: ${textOf(request.messages.at(-1))}`));
+  route(value.faux, async (request, options) => {
+    const text = textOf(request.messages.at(-1));
+    const signal = options?.signal;
+    if (text === "hold" && signal !== undefined && !signal.aborted) await once(signal, "abort");
+    return fauxAssistantMessage(`echo: ${text}`);
+  });
   const backend = await Monchu.open(home, provider, { secretStore: new MemoryStore() });
   const host = await openCoreHost(backend);
   return {
@@ -117,6 +124,55 @@ function holdsOf(name: string, holds: Set<number>): (message: Message) => Messag
 }
 
 describe("wire", () => {
+  it("a stop hands back the user's queued messages and answers each one a bridge sent to keep", async () => {
+    const core = await openCore();
+    const user = await attach(core.host, person("user"));
+    const bridge = await attach(core.host, person("bridge"));
+    try {
+      const id = await user.client.currentRoot();
+      const mine = user.client.root(id);
+      const theirs = bridge.client.root(id);
+      const view = await mine.viewState();
+      try {
+        await mine.submit("reply: first", "u:0", "followUp");
+        await waitFor(() => !presentation(view.value).busy && view.value.entries.length > 1);
+        const said = view.value.entries.at(-1);
+        if (said === undefined) throw new Error("The front said nothing");
+        await mine.submit("hold", "u:1", "followUp");
+        await waitFor(() => presentation(view.value).busy);
+        await theirs.submit("chat one", "b:1", "followUp", [], "keep");
+        await mine.submit("mine", "u:2", "followUp");
+        await theirs.reply(shortId(said.id), "chat two", "b:2", "followUp", [], "keep");
+        await waitFor(() => presentation(view.value).queue.length === 3);
+
+        expect(await mine.abort()).toEqual(["mine"]);
+
+        const texts = (role: string) =>
+          view.value.entries.flatMap(({ model }) =>
+            model?.[0]?.role === role ? [textOf(model[0])] : [],
+          );
+        await waitFor(() => texts("assistant").at(-1)?.includes("chat two") === true);
+        const [one, two] = texts("user").slice(-2);
+        expect(texts("user")).toHaveLength(4);
+        expect(one).toBe("chat one");
+        expect(two).toContain("chat two");
+        // A turn each, so a bridge can tell which message an answer is to.
+        expect(texts("assistant").slice(-2)).toEqual([`echo: ${one}`, `echo: ${two}`]);
+        // Sent again after a dropped link, it isn't taken twice.
+        await theirs.submit("chat one", "b:1", "followUp", [], "keep");
+        await mine.submit("after", "u:3", "followUp");
+        await waitFor(() => texts("assistant").at(-1) === "echo: after");
+        expect(texts("user").filter((text) => text === "chat one")).toHaveLength(1);
+      } finally {
+        view.dispose();
+      }
+    } finally {
+      await bridge.close();
+      await user.close();
+      await core.close();
+    }
+  });
+
   it("runs a call only with arguments that pass its schema, and only a method of the binding", async () => {
     const core = await openCore();
     let rewrite: (message: Message) => Message = (message) => message;

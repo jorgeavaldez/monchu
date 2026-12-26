@@ -24,7 +24,7 @@ import type { Draft, DraftsState } from "../core/drafts.ts";
 import type { PinnedMessage, PinsState } from "../core/pins.ts";
 import type { SecretInput } from "../core/secrets/vault.ts";
 import type { LogAttributes, LogQuery, LogRecord } from "./logs.ts";
-import type { WhenBusy } from "./notices.ts";
+import type { OnAbort, WhenBusy } from "./notices.ts";
 import type { Release } from "./release.ts";
 import type { McpServerReport } from "./reports.ts";
 
@@ -137,13 +137,16 @@ export interface RootClient {
   attach(name: string, data: Uint8Array): Promise<Attachment>;
   /**
    * Resolves on durable admission, never on the answer. Attached images the model can take go inline, refused when
-   * they would pass the conversation's image budget; every attachment is named by its path.
+   * they would pass the conversation's image budget; every attachment is named by its path. A client that carries
+   * someone else's messages sends `onAbort: "keep"`, so a stop leaves them queued instead of handing them to whoever
+   * stopped the front.
    */
   submit(
     message: string,
     requestId: string,
     whenBusy: WhenBusy,
     attachments?: readonly Attachment[],
+    onAbort?: OnAbort,
   ): Promise<void>;
   /** A worker gets its attachments by path only. */
   messageWorker(
@@ -155,7 +158,7 @@ export interface RootClient {
   ): Promise<void>;
   /** Changes a still-queued input in place; false once it left the queue. */
   editQueued(workerName: string | undefined, id: number, change: QueueChange): Promise<boolean>;
-  /** Stops the front only, returning the user's own queued messages, oldest first. */
+  /** Stops the front only, returning the user's own queued messages, oldest first; those sent with "keep" stay. */
   abort(): Promise<string[]>;
   stopWorker(name: string): Promise<void>;
   /** Retires an idle worker from the roster; its history stays. Refused while it or a sub-worker works. */
@@ -178,7 +181,7 @@ export interface RootClient {
   watchInbox(listener: (items: readonly InboxItem[]) => void): Promise<() => void>;
   /**
    * `/reply`: the user's reply to one of the front's messages, by a unique prefix of its id, quoted to the front with
-   * its attachments as `submit` carries them.
+   * its attachments and `onAbort` as `submit` takes them.
    */
   reply(
     id: string,
@@ -186,6 +189,7 @@ export interface RootClient {
     requestId: string,
     whenBusy: WhenBusy,
     attachments?: readonly Attachment[],
+    onAbort?: OnAbort,
   ): Promise<void>;
   /**
    * `/pin`: keeps a copy of a message of the conversation shown (the root's front, or the named worker), by a unique

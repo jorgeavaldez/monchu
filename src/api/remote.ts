@@ -35,6 +35,7 @@ import {
 } from "./contract.ts";
 import { afterAwake } from "./awake.ts";
 import { Lasting, UPDATE_REGAIN_FOR_MS } from "./lasting.ts";
+import type { OnAbort } from "./notices.ts";
 import type { Release } from "./release.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -119,9 +120,13 @@ class RemoteRoot implements RootClient {
     requestId: string,
     whenBusy: "steer" | "followUp",
     attachments?: readonly Attachment[],
+    onAbort?: OnAbort,
   ) {
     return this.act((root) =>
-      root.submit({ message, requestId, whenBusy, ...sent(attachments) }, context),
+      root.submit(
+        { message, requestId, whenBusy, ...sent(attachments), ...(onAbort ? { onAbort } : {}) },
+        context,
+      ),
     );
   }
   messageWorker(
@@ -215,9 +220,13 @@ class RemoteRoot implements RootClient {
     requestId: string,
     whenBusy: "steer" | "followUp",
     attachments?: readonly Attachment[],
+    onAbort?: OnAbort,
   ) {
     return this.act((root) =>
-      root.reply({ id, message, requestId, whenBusy, ...sent(attachments) }, context),
+      root.reply(
+        { id, message, requestId, whenBusy, ...sent(attachments), ...(onAbort ? { onAbort } : {}) },
+        context,
+      ),
     );
   }
   /** A read, so it waits through a drop instead of failing at once. */

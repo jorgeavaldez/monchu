@@ -144,6 +144,7 @@ const trusted = <T>(): Schema<T> => ({});
 const text = str();
 const id = str({ min: 1 });
 const count = int({ min: 0 });
+const onAbort = opt(oneOf("withdraw", "keep"));
 const attachments = opt(
   arr(obj({ id, name: text, size: count }), { max: ATTACHMENTS_PER_MESSAGE }),
 );
@@ -282,8 +283,8 @@ export const Root = remote("monchu.root", {
   hostAddress: () => CoreHost(),
   state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
   methods: {
-    submit: method(obj({ message: text, requestId: text, whenBusy, attachments })),
-    reply: method(obj({ id, message: text, requestId: text, whenBusy, attachments })),
+    submit: method(obj({ message: text, requestId: text, whenBusy, attachments, onAbort })),
+    reply: method(obj({ id, message: text, requestId: text, whenBusy, attachments, onAbort })),
     messageWorker: method(
       obj({ worker: text, message: text, requestId: text, whenBusy, attachments }),
     ),

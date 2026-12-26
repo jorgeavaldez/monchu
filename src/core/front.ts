@@ -41,6 +41,7 @@ import {
   parseWorkerNotice,
   replyText,
   systemNoticeSummary,
+  type OnAbort,
   type WhenBusy,
 } from "../api/notices.ts";
 import { activeWatch, activeWindow, type ActiveWatch } from "./active-view.ts";
@@ -339,13 +340,15 @@ export class Front implements RootClient {
 
   /**
    * Resolves on durable admission, never on the model answer. Retry with the same request ID. `whenBusy` decides
-   * whether a message reaching a busy front steers its run or waits for it to finish.
+   * whether a message reaching a busy front steers its run or waits for it to finish, `onAbort` whether `abort` takes it
+   * back.
    */
   async submit(
     message: string,
     requestId: string,
     whenBusy: WhenBusy,
     attachments: readonly Attachment[] = [],
+    onAbort: OnAbort = "withdraw",
   ): Promise<void> {
     if ((!message.trim() && attachments.length === 0) || !requestId.trim())
       throw new Error("Message and request ID are required");
@@ -373,7 +376,7 @@ export class Front implements RootClient {
       attachments.length ? await this.imageInput(front) : undefined,
     );
     const submission = await front.submit(
-      { type: "input", content: input.content, requestId, whenBusy },
+      { type: "input", content: input.content, requestId, whenBusy, onAbort },
       context,
     );
     // Each in its own commit: one plugin's failure, which it reports, never undoes another's.
@@ -446,7 +449,8 @@ export class Front implements RootClient {
   /**
    * `/reply`: the user's reply to one of the front's messages, named by a unique prefix of its id, goes to the front
    * as a message that quotes it, so it stands on its own whatever came between. Any message takes a reply; an ask is
-   * marked answered, and a second reply says it corrects the first. Attachments go along as `submit` carries them.
+   * marked answered, and a second reply says it corrects the first. Attachments and `onAbort` go along as `submit`
+   * takes them.
    */
   async reply(
     id: string,
@@ -454,6 +458,7 @@ export class Front implements RootClient {
     requestId: string,
     whenBusy: WhenBusy,
     attachments: readonly Attachment[] = [],
+    onAbort: OnAbort = "withdraw",
   ): Promise<void> {
     if (!text.trim()) throw new Error("Usage: /reply <id> <text>");
     const front = await this.conversation();
@@ -473,6 +478,7 @@ export class Front implements RootClient {
       requestId,
       whenBusy,
       attachments,
+      onAbort,
     );
     await front.commit(async (tx) => {
       const stored = (await tx.doc(InboxItemsDoc, front.id)).items.find(
@@ -725,7 +731,8 @@ export class Front implements RootClient {
 
   /**
    * Stop the front only. Returns the user's own queued messages, oldest first, withdrawn so the caller can put them
-   * back in the editor. What agents and Monchu queued stays, and starts the front's next turn.
+   * back in the editor. What anyone else queued stays (agents, Monchu, a client that sent "keep"), and starts the
+   * front's next turn.
    */
   async abort(): Promise<string[]> {
     const front = await this.conversation();
