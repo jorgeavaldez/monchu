@@ -6,6 +6,7 @@
  * server, workers, jobs, secrets, roots, `/reload` and `/restart`, and the terminal. CI runs it on this checkout and on
  * the installed release tarball (`MONCHU_E2E_ENTRY`). A new surface, tool or plugin gets a step here.
  */
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -15,6 +16,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Server } from "../src/api/contract.ts";
 import type { Draft, JobEvent, PinnedMessage, RootClient } from "../src/api/client.ts";
 import { shortId } from "../src/api/ids.ts";
 import type { RemoteClient } from "../src/api/remote.ts";
@@ -170,15 +172,20 @@ async function ok(tool: string, args: object): Promise<string> {
 
 /**
  * A person's /restart, back once the client reaches the new core: calls fail until it holds its root there again
- * (`src/api/lasting.ts`), as the wire contract says.
+ * (`src/api/lasting.ts`), as the wire contract says. A quick one is no lost connection, so only the server says it ran.
  */
 async function restart(): Promise<void> {
-  const reconnects = monchu.reports.filter((report) => report === "reconnected to Monchu").length;
-  await monchu.client.restart();
-  await waitFor(
-    () => monchu.reports.filter((report) => report === "reconnected to Monchu").length > reconnects,
-    60_000,
-  );
+  const server = await monchu.client.host.get(Server, {}, BACKGROUND_CONTEXT);
+  try {
+    const { pid } = server.status.value.core;
+    await monchu.client.restart();
+    await waitFor(() => {
+      const { core } = server.status.value;
+      return core.state === "running" && core.pid !== pid;
+    }, 60_000);
+  } finally {
+    server.release();
+  }
   await waitFor(
     () =>
       monchu.root.workers().then(

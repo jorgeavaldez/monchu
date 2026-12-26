@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Server as MonchuServer } from "../src/api/contract.ts";
 import { attachSocket, socketPath } from "../src/server/socket.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -695,6 +697,20 @@ async function menuSend(message: string): Promise<void> {
     "--fn",
     `${replies} > ${before} && !document.querySelector(".live, .tool.running")`,
   );
+}
+
+/** The core process as the home's server reports it. */
+async function coreStatus(home: string) {
+  const attached = await attachSocket(socketPath(home), (error) => console.error(error.message));
+  if (attached === undefined) throw new Error("no server answers");
+  try {
+    const server = await attached.client.host.get(MonchuServer, {}, BACKGROUND_CONTEXT);
+    const { core } = server.status.value;
+    server.release();
+    return core;
+  } finally {
+    await attached.close();
+  }
 }
 
 /** Observe each browser-submitted call through the public client, even when a stream filter hides its tool row. */
@@ -3774,12 +3790,19 @@ async function journeys(
       await browser("fill", "textarea", "before restart");
       await browser("press", "Enter");
       await browser("wait", "--fn", `${replies} > ${sent} && !document.querySelector(".live")`);
+      const running = await coreStatus(home);
       const asked = performance.now();
       await browser("fill", "textarea", "/restart");
       await browser("press", "Enter");
       if ((await page(`document.querySelector("textarea").value`)) !== "")
         await browser("press", "Enter");
-      await browser("wait", "--fn", `document.querySelector(".link")?.dataset.state !== "live"`);
+      // A restart quicker than a second never shows as a lost link: the server says the core is a new one.
+      for (;;) {
+        const { state, pid } = await coreStatus(home);
+        if (state === "running" && pid !== running.pid) break;
+        check(performance.now() - asked < 25_000, "/restart brought no new core");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
       await browser("wait", "--fn", `document.querySelector(".link")?.dataset.state === "live"`);
       report.metrics["restart.backMs"] = ms(asked);
       check(
