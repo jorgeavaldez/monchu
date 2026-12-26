@@ -4,6 +4,7 @@
  * and picks up again from a fresh snapshot.
  */
 import {
+  isChordError,
   PluginError,
   type Contract,
   type HoldOptions,
@@ -348,7 +349,13 @@ export class RemoteClient implements Client {
     input: ParamsOf<C>,
     options: HoldOptions<C> = {},
   ): Promise<Lasting<C>> {
-    const lasting = await this.run(() => Lasting.open(this.host, type, input, options));
+    const lasting = await this.run(() => Lasting.open(this.host, type, input, options)).catch(
+      (error: unknown) => {
+        // The first reference of its kind since the core was updated: nothing held before could tell.
+        if (isChordError(error, "contract_mismatch")) this.outdated();
+        throw error;
+      },
+    );
     lasting.patience = () => this.patience();
     lasting.onOutdated = this.outdated;
     lasting.linkDown = () => this.down;

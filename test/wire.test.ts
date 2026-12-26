@@ -342,6 +342,43 @@ describe("wire", () => {
     }
   });
 
+  it("tells a client whose first message to a root meets an outgrown contract that it is outdated", async () => {
+    const core = await openCore();
+    const holds = new Set<number>();
+    // As a core already on a new Root version answers this client, whose Session it still serves.
+    const dialer = memoryDial(core.host, person("a"), (link) =>
+      tamper(link, {
+        send: holdsOf("monchu.root", holds),
+        receive: (message) => {
+          if (message.kind !== "bound") return message;
+          const entry = message.holds.find((each) => holds.has(each.hold));
+          if (entry === undefined) return message;
+          return {
+            kind: "failed",
+            hold: entry.hold,
+            cause: {
+              kind: "waiting",
+              error: { kind: "chord", error: { code: "contract_mismatch", message: "changed" } },
+            },
+          };
+        },
+      }),
+    );
+    const errors: string[] = [];
+    const attached = await connectRemote(dialer.dial, {
+      onError: (error) => errors.push(error.message),
+    });
+    if (attached === undefined) throw new Error("Nothing answered");
+    try {
+      const root = attached.client.root(await attached.client.currentRoot());
+      await expect(root.submit("hello", "o:1", "followUp")).rejects.toThrow("changed");
+      expect(errors).toEqual([OUTDATED_CORE]);
+    } finally {
+      await attached.close();
+      await core.close();
+    }
+  });
+
   it("tells a client the core refuses from its first reference that it is outdated", async () => {
     const core = await openCore();
     const holds = new Set<number>();

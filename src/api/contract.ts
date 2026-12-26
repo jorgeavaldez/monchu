@@ -278,7 +278,7 @@ export const Session = remote("monchu.session", {
 
 /** One root's front and crew; methods with a `worker` act on that worker of the root. */
 export const Root = remote("monchu.root", {
-  version: 3,
+  version: 4,
   params: { root: id },
   hostAddress: () => CoreHost(),
   state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
