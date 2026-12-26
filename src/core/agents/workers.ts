@@ -1160,7 +1160,7 @@ export function createWorkerTools(
     tools: [
       defineTool({
         name: "start_worker",
-        description: `Start a standing background worker for a domain (a project, repo, machine, or area like the user's notes) that no open worker owns; check worker_status first, and route asks in an owned domain with message_worker instead. Name it for the domain, not the task. Pass the user's ask in their own words and the outcome they want: the worker reads the shared manual, notes, and skills itself and decides the approach and scope. Returns immediately; results arrive automatically. cwd defaults to this conversation's current directory. Only start work the user authorized. Pick the worker's model with a profile, or model and thinking; omitted, it runs on the worker default (${describeRole(role())}). A worker keeps its model for life, so its prompt cache holds; pick at the start.${profilesText}`,
+        description: `Start a standing background worker for a domain (a project, repo, machine, or area like the user's notes) that no open worker owns; check worker_status first, and route asks in an owned domain with message_worker instead. Name it for the domain, not the task. Give it the outcome the user wants, why, and the context only you have, such as their decisions, never a solution of yours: the worker reads the shared manual, notes, and skills itself and decides the approach and scope. Returns immediately; results arrive automatically. cwd defaults to this conversation's current directory. Only start work the user authorized. Pick the worker's model with a profile, or model and thinking; omitted, it runs on the worker default (${describeRole(role())}). A worker keeps its model for life, so its prompt cache holds; pick at the start.${profilesText}`,
         parameters: Type.Object({
           name: Type.String({ minLength: 1 }),
           task: Type.String({ minLength: 1 }),
@@ -1200,7 +1200,7 @@ export function createWorkerTools(
       defineTool({
         name: "message_worker",
         description:
-          "Route an ask to an existing background worker, normally the one that owns its domain. Steers its current run, or starts another run if idle. Returns immediately; the result arrives automatically. The worker keeps its model and thinking level, so its prompt cache holds; only a new worker picks another.",
+          "Route an ask to an existing background worker, normally the one that owns its domain. Give it the outcome the user wants and the context it lacks, never a solution of yours. Steers its current run, or starts another run if idle. Returns immediately; the result arrives automatically. The worker keeps its model and thinking level, so its prompt cache holds; only a new worker picks another.",
         parameters: Type.Object({
           name: Type.String({ minLength: 1 }),
           message: Type.String({ minLength: 1 }),
