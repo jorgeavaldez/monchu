@@ -133,7 +133,7 @@ export default (monchu) => {
       expect(monchu.client.commands().map((command) => command.name)).toContain("boom");
       const left = Number((await readFile(join(home, "left.txt"), "utf8")).trim());
       expect(left).toBeGreaterThan(1);
-      expect(running(left)).toBe(false);
+      await waitFor(() => !running(left));
       // The second crash within minutes: the core comes back without home plugins.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
       await waitFor(async () => (await crashes()) === 2 && monchu.client.connected, 60_000);
@@ -167,10 +167,15 @@ export default (monchu) => {
       const lost = async () =>
         (await logText(home)).split("\n").filter((line) => line === "core crashed").length;
       const command = join(home, "command.pid");
+      const script = join(home, "command.mjs");
+      await writeFile(
+        script,
+        'import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], process.pid + "\\n");\nsetInterval(() => {}, 1000);\n',
+      );
       await (
         await front(monchu.client)
       ).submit(
-        `call bash ${JSON.stringify({ command: `echo $$ > '${command}'; exec sleep 600` })}`,
+        `call bash ${JSON.stringify({ command: `'${process.execPath}' '${script}' '${command}'` })}`,
         "unbreakable:sleep",
         "followUp",
       );
@@ -181,7 +186,7 @@ export default (monchu) => {
       // Nothing in the frozen core runs any more: only the server can end it, and the shell command it left behind.
       void (await front(monchu.client)).command("freeze", "").catch(() => "");
       await waitFor(async () => (await lost()) === 1 && monchu.client.connected, 120_000);
-      expect(running(pid)).toBe(false);
+      await waitFor(() => !running(pid));
       await answers(monchu.client, "back");
       void (await front(monchu.client)).command("freeze", "").catch(() => "");
       await waitFor(async () => (await lost()) === 2 && monchu.client.connected, 120_000);

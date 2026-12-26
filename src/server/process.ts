@@ -11,6 +11,7 @@
  * (`RECOVERY_ENV`); durable work it accepted resumes there.
  */
 import { fork, spawn } from "node:child_process";
+import { join } from "node:path";
 import { ipcLink, type Link } from "@earendil-works/chord";
 import type { ServerStatus } from "../api/contract.ts";
 import type { CoreProcess } from "./host.ts";
@@ -108,10 +109,12 @@ type Child = {
 export function killTree(pid: number): void {
   try {
     if (process.platform === "win32")
-      spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      }).on("error", () => {});
+      // Detached: Windows ends a process's other children with it, and a dying core asks for this too.
+      spawn(
+        join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+        ["/F", "/T", "/PID", String(pid)],
+        { detached: true, stdio: "ignore", windowsHide: true },
+      ).on("error", () => {});
     else process.kill(-pid, "SIGKILL");
   } catch {
     // Nothing left to kill.
