@@ -5,12 +5,14 @@
  */
 import { ipcLink, type IpcPort, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ChildProcess } from "node:child_process";
+import { subscribe } from "node:diagnostics_channel";
 import { Server } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
 import { LockHeld } from "../core/lock.ts";
 import { containPluginFault } from "../core/plugins.ts";
 import { openCoreHost, type CoreHost } from "./host.ts";
-import { CLOSE, LOCKED_EXIT, READY } from "./process.ts";
+import { CLOSE, killTree, LOCKED, READY, type Spawned } from "./process.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -31,6 +33,36 @@ function channel(): IpcPort {
   };
 }
 
+/**
+ * Tells the server of each process the core spawns, and of its end, so none outlives a core that dies (`Spawned`). One
+ * spawned in the very turn that ends the core is ended here: the server hasn't heard of it.
+ */
+function tellSpawned(): void {
+  const tell = (message: Spawned) => {
+    if (process.connected) process.send?.(message, undefined, undefined, () => {});
+  };
+  const untold = new Set<ChildProcess>();
+  subscribe("child_process", (message) => {
+    if (typeof message !== "object" || message === null) return;
+    const child: unknown = Reflect.get(message, "process");
+    if (!(child instanceof ChildProcess)) return;
+    untold.add(child);
+    // Published before the process starts: it has its pid once `spawn()` returned.
+    queueMicrotask(() => {
+      untold.delete(child);
+      const { pid } = child;
+      if (pid === undefined) return;
+      tell({ spawned: pid });
+      child.once("exit", () => tell({ ended: pid }));
+    });
+  });
+  process.on("exit", () => {
+    // Listed first: on Windows, ending one spawns another.
+    const pids = [...untold].flatMap(({ pid }) => (pid === undefined ? [] : [pid]));
+    for (const pid of pids) killTree(pid);
+  });
+}
+
 /** Run the core until it is told to close or its parent goes; resolves once it closed. */
 export async function runCore(open: () => Promise<Monchu>): Promise<void> {
   // A plugin's own uncaught failure is told and the core runs on; any other still stops it, as Node would.
@@ -41,10 +73,13 @@ export async function runCore(open: () => Promise<Monchu>): Promise<void> {
   };
   process.on("uncaughtException", fatal);
   process.on("unhandledRejection", fatal);
+  tellSpawned();
   const backend = await open().catch((error: unknown) => {
     if (!(error instanceof LockHeld)) throw error;
     console.error(error.message);
-    process.exit(LOCKED_EXIT);
+    process.send?.(LOCKED, undefined, undefined, () => process.exit(1));
+    // Nothing runs until then.
+    return new Promise<never>(() => {});
   });
   const core = await serveUpstream(backend, ipcLink(channel()));
   const closed = Promise.withResolvers<void>();

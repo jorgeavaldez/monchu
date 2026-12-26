@@ -1,3 +1,4 @@
+import { REDACTION } from "./secrets/tool.ts";
 import { type Models, type MutableModels } from "@earendil-works/pi-ai";
 import type { Skill } from "./skills/index.ts";
 import {
@@ -245,6 +246,10 @@ export class Extensions {
       const extension = owned.has(name) ? undefined : this.registry.snapshot().extension(name);
       if (extension !== undefined) this.registry.uninstall(extension);
     }
+    // An install replaces an extension in its place and adds a new one last: the redaction must stay behind a plugin that
+    // is new in this build.
+    const redaction = this.registry.snapshot().extension(REDACTION);
+    if (redaction !== undefined) this.registry.uninstall(redaction);
     for (const extension of build.extensions) this.registry.install(extension);
     this.current = build;
     this.plugins.settle(build.plugins);

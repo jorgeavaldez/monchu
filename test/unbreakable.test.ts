@@ -3,7 +3,7 @@
  * home that breaks it, and checks a client still reaches a front that answers. Every way the home adds code or
  * settings belongs here (see AGENTS.md).
  */
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteClient } from "../src/api/remote.ts";
@@ -55,25 +55,42 @@ async function answers(client: RemoteClient, text: string, reply = `Faux reply: 
   await waitFor(() => texts().some((each) => each.startsWith(reply)), 30_000);
 }
 
+/** Whether a process runs. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe("a home that breaks the core", () => {
-  it("comes up in safe mode when a home plugin kills the core as it starts", async () => {
-    const home = await smokeHome({ killer: "export default () => { process.exit(3); };\n" });
-    const monchu = await serve(home);
-    try {
-      // The front hears why, and still answers.
-      const texts = await frontTexts(monchu.client);
-      await waitFor(() =>
-        texts().some((text) =>
-          text.includes("Monchu restarted in safe mode, without home plugins"),
-        ),
-      );
-      expect(texts().find((text) => text.includes("safe mode"))).toContain("failed to start");
-      await answers(monchu.client, "hi");
-      expect(await logText(home)).toContain("Monchu restarted in safe mode");
-    } finally {
-      await monchu.stop();
-    }
-  }, 180_000);
+  // 75 is what a core that finds the home taken once exited with.
+  it.each([3, 75])(
+    "comes up in safe mode when a home plugin ends the core as it starts (%i)",
+    async (code) => {
+      const home = await smokeHome({
+        killer: `export default () => { process.exit(${code}); };\n`,
+      });
+      const monchu = await serve(home);
+      try {
+        // The front hears why, and still answers.
+        const texts = await frontTexts(monchu.client);
+        await waitFor(() =>
+          texts().some((text) =>
+            text.includes("Monchu restarted in safe mode, without home plugins"),
+          ),
+        );
+        expect(texts().find((text) => text.includes("safe mode"))).toContain("failed to start");
+        await answers(monchu.client, "hi");
+        expect(await logText(home)).toContain("Monchu restarted in safe mode");
+      } finally {
+        await monchu.stop();
+      }
+    },
+    180_000,
+  );
 
   it("comes up in safe mode when a home plugin hangs the core as it starts", async () => {
     // A busy loop: no timer of the core's own can end it, only the server's 60 s wait for a ready core.
@@ -90,8 +107,18 @@ describe("a home that breaks the core", () => {
 
   it("restarts a core a plugin crashes once it runs, and in safe mode when it crashes again", async () => {
     const home = await smokeHome({
-      bomb: `export default (monchu) => {
-  monchu.registerCommand("boom", { description: "crash the core", handler: () => process.exit(4) });
+      bomb: `import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+export default (monchu) => {
+  monchu.registerCommand("boom", {
+    description: "crash the core",
+    handler: () => {
+      // In the turn that ends the core.
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+      appendFileSync(monchu.home + "/left.txt", child.pid + "\\n");
+      process.exit(4);
+    },
+  });
 };
 `,
     });
@@ -104,6 +131,9 @@ describe("a home that breaks the core", () => {
       await waitFor(async () => (await crashes()) === 1 && monchu.client.connected, 60_000);
       await answers(monchu.client, "back");
       expect(monchu.client.commands().map((command) => command.name)).toContain("boom");
+      const left = Number((await readFile(join(home, "left.txt"), "utf8")).trim());
+      expect(left).toBeGreaterThan(1);
+      expect(running(left)).toBe(false);
       // The second crash within minutes: the core comes back without home plugins.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
       await waitFor(async () => (await crashes()) === 2 && monchu.client.connected, 60_000);
@@ -124,6 +154,49 @@ describe("a home that breaks the core", () => {
       await monchu.stop();
     }
   }, 240_000);
+
+  it("ends a core a plugin freezes, with the commands it ran, and comes back in safe mode when it freezes again", async () => {
+    const home = await smokeHome({
+      freezer: `export default (monchu) => {
+  monchu.registerCommand("freeze", { description: "block the core", handler: () => { for (;;) {} } });
+};
+`,
+    });
+    const monchu = await serve(home);
+    try {
+      const lost = async () =>
+        (await logText(home)).split("\n").filter((line) => line === "core crashed").length;
+      const command = join(home, "command.pid");
+      await (
+        await front(monchu.client)
+      ).submit(
+        `call bash ${JSON.stringify({ command: `echo $$ > '${command}'; exec sleep 600` })}`,
+        "unbreakable:sleep",
+        "followUp",
+      );
+      const written = () => readFile(command, "utf8").catch(() => "");
+      await waitFor(async () => (await written()).endsWith("\n"), 30_000);
+      const pid = Number(await written());
+      expect(running(pid)).toBe(true);
+      // Nothing in the frozen core runs any more: only the server can end it, and the shell command it left behind.
+      void (await front(monchu.client)).command("freeze", "").catch(() => "");
+      await waitFor(async () => (await lost()) === 1 && monchu.client.connected, 120_000);
+      expect(running(pid)).toBe(false);
+      await answers(monchu.client, "back");
+      void (await front(monchu.client)).command("freeze", "").catch(() => "");
+      await waitFor(async () => (await lost()) === 2 && monchu.client.connected, 120_000);
+      const texts = await frontTexts(monchu.client);
+      await waitFor(() =>
+        texts().some((text) =>
+          text.includes("Monchu restarted in safe mode, without home plugins"),
+        ),
+      );
+      expect(texts().some((text) => text.includes("it stopped answering"))).toBe(true);
+      await answers(monchu.client, "safe");
+    } finally {
+      await monchu.stop();
+    }
+  }, 360_000);
 
   it("opens as usual, without safe mode, when every file it reads from the home is broken", async () => {
     const home = await smokeHome({
@@ -147,8 +220,11 @@ export default (monchu) => monchu.registerTask(defineTask({ name: "monchu.job", 
       "web.json",
       "web-sessions.json",
       "web-client.json",
+      "owner.sqlite",
     ])
       await writeFile(join(home, file), "{not json");
+    await mkdir(join(home, "secrets"));
+    await writeFile(join(home, "secrets", "index.json"), "{not json");
     await mkdir(join(home, "skills", "broken"), { recursive: true });
     await writeFile(join(home, "skills", "broken", "SKILL.md"), "---\nname: [\n---\n");
     await mkdir(join(home, "memories"), { recursive: true });
@@ -161,7 +237,14 @@ export default (monchu) => monchu.registerTask(defineTask({ name: "monchu.job", 
       const log = await logText(home);
       expect(log).not.toContain("safe mode");
       expect(log).not.toContain("core crashed");
-      for (const part of ["mcp.json", "SKILL.md", "Plugin syntax", "Plugin throws", "Plugin clash"])
+      for (const part of [
+        "mcp.json",
+        "SKILL.md",
+        "Plugin syntax",
+        "Plugin throws",
+        "Plugin clash",
+        "index.json is fixed or removed",
+      ])
         expect(log).toContain(part);
       expect(monchu.output()).toContain("web is off");
     } finally {

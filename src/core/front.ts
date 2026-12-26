@@ -196,6 +196,8 @@ export type FrontHost = {
   saveDefault(role: "front" | "worker", pick: ModelPick): Promise<void>;
   /** Counts a client view of a root while it stays attached; the returned function releases it. */
   show(id: ConversationId): () => void;
+  /** A non-fatal failure, shown in every client and logged. */
+  report(message: string): void;
   /** Another root's record, by any unique prefix of its id. */
   findRoot(prefix: string): Promise<RootRecord>;
 };
@@ -750,26 +752,32 @@ export class Front implements RootClient {
   /**
    * Stop the front only. Returns the user's own queued messages, oldest first, withdrawn so the caller can put them
    * back in the editor. What anyone else queued stays (agents, Monchu, a client that sent "keep"), and starts the
-   * front's next turn.
+   * front's next turn. Withdrawn messages come back whatever fails after: nothing else holds them any more.
    */
   async abort(): Promise<string[]> {
     const front = await this.conversation();
     const { withdrawn } = await front.abort(context);
     // Who sent an input is what `onAbort` said, never how its text reads: the user may paste a notice into a message.
     const mine = withdrawn.filter((item) => item.conversationId === front.id);
-    // The front never gets them, so plugins that follow it drop them too.
-    if (mine.length > 0)
-      await front.commit(async (tx) => {
-        for (const { id } of mine)
-          await this.host.extensions.plugin.front.change(
-            { submission: id, text: undefined, messages: [] },
-            tx,
-            front.id,
-          );
-      }, context);
-    const provider = await this.host.harness.snapshot(ProviderDoc, front.id, context);
-    if (provider !== undefined) cleanupSessionResources(provider.sessionId);
-    await this.continueQueued();
+    try {
+      // The front never gets them, so plugins that follow it drop them too.
+      if (mine.length > 0)
+        await front.commit(async (tx) => {
+          for (const { id } of mine)
+            await this.host.extensions.plugin.front.change(
+              { submission: id, text: undefined, messages: [] },
+              tx,
+              front.id,
+            );
+        }, context);
+      const provider = await this.host.harness.snapshot(ProviderDoc, front.id, context);
+      if (provider !== undefined) cleanupSessionResources(provider.sessionId);
+      await this.continueQueued();
+    } catch (error) {
+      this.host.report(
+        `The front stopped, but its next turn may not start: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     return mine.map(inputText);
   }
 

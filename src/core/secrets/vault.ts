@@ -129,18 +129,25 @@ const Entry = Type.Object({
 });
 type Index = { secrets: Record<string, Static<typeof Entry>> };
 
-/** The index as written; an entry that doesn't parse is left out rather than trusted. */
-function readIndex(text: string): Index {
+/**
+ * The index as written; an entry that doesn't parse is left out rather than trusted. `damaged` when any was, so values
+ * the index no longer names are still redacted.
+ */
+function readIndex(text: string): { index: Index; damaged: boolean } {
   const parsed: unknown = JSON.parse(text);
   const secrets: Index["secrets"] = {};
   const entries =
     typeof parsed === "object" && parsed !== null && "secrets" in parsed
       ? parsed.secrets
       : undefined;
-  if (typeof entries === "object" && entries !== null)
-    for (const [name, entry] of Object.entries(entries))
-      if (SECRET_NAME.test(name) && Check(Entry, entry)) secrets[name] = { ...entry };
-  return { secrets };
+  if (typeof entries !== "object" || entries === null || Array.isArray(entries))
+    return { index: { secrets }, damaged: true };
+  for (const [name, entry] of Object.entries(entries))
+    if (SECRET_NAME.test(name) && Check(Entry, entry)) secrets[name] = { ...entry };
+  return {
+    index: { secrets },
+    damaged: Object.keys(secrets).length < Object.keys(entries).length,
+  };
 }
 
 /** Who uses a secret, for the audit record: never the value. */
@@ -158,6 +165,8 @@ export class Vault {
   private provided: SecretStore | undefined;
   private readonly audit: (body: string, attributes: Record<string, string>) => void;
   private index: Index | undefined;
+  /** The index as read names less than was written in it (see `readIndex`). */
+  private damaged = false;
   private cached: Promise<Record<string, string>> | undefined;
   private writing: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<(secrets: readonly SecretInfo[]) => void>();
@@ -196,7 +205,17 @@ export class Vault {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
       throw error;
     });
-    this.index = text === undefined ? { secrets: {} } : readIndex(text);
+    try {
+      const read =
+        text === undefined ? { index: { secrets: {} }, damaged: false } : readIndex(text);
+      this.damaged = read.damaged;
+      this.index = read.index;
+    } catch (error) {
+      throw new Error(
+        `Secrets can't be used until ${this.indexPath} is fixed or removed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
     return this.index;
   }
 
@@ -308,10 +327,10 @@ export class Vault {
     });
   }
 
-  /** Every stored value by key; one store read until the next change. */
+  /** Every stored value by key; one store read until the next change. Read even when the index is damaged or can't be read. */
   private async values(): Promise<Record<string, string>> {
-    const index = await this.loadIndex();
-    if (Object.keys(index.secrets).length === 0) return {};
+    const index = await this.loadIndex().catch(() => undefined);
+    if (index !== undefined && !this.damaged && Object.keys(index.secrets).length === 0) return {};
     const read = (this.cached ??= this.store.readAll());
     try {
       return await read;

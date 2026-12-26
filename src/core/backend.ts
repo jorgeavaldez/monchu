@@ -181,6 +181,7 @@ export class Monchu implements Client {
       checkPick: (pick) => this.checkPick(pick),
       saveDefault: (role, pick) => this.saveDefault(role, pick),
       show: (id) => this.show(id),
+      report: (message) => reports.report(message),
       findRoot: async (prefix) => findRoot(await this.records(), prefix),
     };
     this.pusher = new Pusher(home, (body, attributes) =>
@@ -830,7 +831,11 @@ export class Monchu implements Client {
     }, context);
     const doc = await this.harness.watchDoc(SecretsDoc, context);
     if (doc === undefined) throw new Error("Secrets document is missing");
-    let secrets = await this.vault.list();
+    // A broken index must not keep a client out: it shows no secrets, and each use fails until it is fixed.
+    let secrets = await this.vault.list().catch((error: unknown) => {
+      this.reports.report(error instanceof Error ? error.message : String(error));
+      return [];
+    });
     const pending = (value: typeof doc.value) =>
       value.requests.map(({ waiting: _waiting, ...request }) => ({ ...request }));
     // A watch hears only changes: the requests pending now come first.

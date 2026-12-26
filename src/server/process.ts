@@ -1,8 +1,8 @@
 /**
  * The core as a child process of the server: one per home (the core takes the home's lock before it opens the store),
  * started when a client needs it, closed gracefully (it runs Durable's `close`), and killed only if it hangs past the
- * grace period. They talk over the IPC channel, which carries Chord's link besides the core's `ready` and the server's
- * `close`.
+ * grace period. They talk over the IPC channel, which carries Chord's link besides the core's `ready`, the processes it
+ * spawns (`Spawned`) and the server's `close`.
  *
  * It is also the core's supervisor, so nothing in the home can keep Monchu down. A core that fails to start (it exits or
  * hangs past the ready timeout) is started again at once in safe mode, without home plugins: those are the only code the
@@ -10,7 +10,7 @@
  * Safe mode lasts until a person's `/restart`. Each core told why it was started again says so to the front
  * (`RECOVERY_ENV`); durable work it accepted resumes there.
  */
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { ipcLink, type Link } from "@earendil-works/chord";
 import type { ServerStatus } from "../api/contract.ts";
 import type { CoreProcess } from "./host.ts";
@@ -18,8 +18,13 @@ import type { CoreProcess } from "./host.ts";
 /** What the core says once it serves, and what the server says to have it close. */
 export const READY = "monchu:ready";
 export const CLOSE = "monchu:close";
-/** The exit code of a core that found another one holding the home's lock. */
-export const LOCKED_EXIT = 75;
+/**
+ * A process the core spawned, or one that ended. A shell command leads a process group of its own, so nothing ties it to
+ * a core that died: the server ends the ones still running.
+ */
+export type Spawned = { readonly spawned: number } | { readonly ended: number };
+/** What a core says before it exits because another process holds the home: nothing a safe start would change. */
+export const LOCKED = "monchu:locked";
 
 /** What a core started again is told: a `Recovery` as JSON (see `readRecovery`). */
 const RECOVERY_ENV = "MONCHU_RECOVERY";
@@ -56,6 +61,10 @@ export function readRecovery(
 const REPEAT_MS = 10 * 60_000;
 /** Crashes in a row, each soon after its start, before the server stops starting the core on its own. */
 const MAX_RESTARTS = 5;
+/** The longest wait before one of those starts; whoever asks for the core meanwhile waits too. */
+const LONGEST_WAIT_MS = 1000 * 2 ** (MAX_RESTARTS - 2);
+/** After them a client's ask fails until this has passed. */
+const GIVEN_UP_MS = 60_000;
 /** A core that ran this long without crashing resets the count. */
 const STABLE_MS = 60_000;
 /** The end of a failed core's standard error kept for its reason. */
@@ -95,6 +104,27 @@ type Child = {
   kill(): void;
 };
 
+/** Kills a process and everything below it: its group, or its tree on Windows. */
+export function killTree(pid: number): void {
+  try {
+    if (process.platform === "win32")
+      spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      }).on("error", () => {});
+    else process.kill(-pid, "SIGKILL");
+  } catch {
+    // Nothing left to kill.
+  }
+}
+
+/** The process a message of the core's tells of, if it is one. */
+function spawnedBy(message: unknown, key: "spawned" | "ended"): number | undefined {
+  if (typeof message !== "object" || message === null) return undefined;
+  const pid: unknown = Reflect.get(message, key);
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+}
+
 /** Fork a core. Its output is mirrored to this process's, and told to `onStderr`. */
 function spawnCore(
   entry: string,
@@ -119,20 +149,19 @@ function spawnCore(
     process.stderr.write(chunk);
   });
   const { pid } = child;
-  const killTree = () => {
+  /** What it spawned and has not said ended. */
+  const running = new Set<number>();
+  const kill = () => {
     // It never ran.
     if (pid === undefined) return;
-    try {
-      if (windows) child.kill();
-      else process.kill(-pid, "SIGKILL");
-    } catch {
-      // Nothing left to kill.
-    }
+    if (windows) child.kill();
+    else killTree(pid);
   };
   const exited = new Promise<Exit>((resolve) => {
     child.once("exit", (code, signal) => {
       // However it ended, nothing it spawned outlives it.
-      if (!windows) killTree();
+      if (!windows) kill();
+      for (const left of running) killTree(left);
       resolve({ code, signal });
     });
     child.once("error", (error) => {
@@ -146,12 +175,18 @@ function spawnCore(
   const timer = setTimeout(() => {
     ready.reject(new StartFailed(`not ready in ${READY_MS / 1000}s`, false));
   }, READY_MS);
+  let locked = false;
   child.on("message", (message: unknown) => {
     if (message === READY) ready.resolve();
+    if (message === LOCKED) locked = true;
+    const spawned = spawnedBy(message, "spawned");
+    if (spawned !== undefined) running.add(spawned);
+    const ended = spawnedBy(message, "ended");
+    if (ended !== undefined) running.delete(ended);
   });
   void exited.then((exit) => {
     clearTimeout(timer);
-    ready.reject(new StartFailed(exitText(exit), exit.code === LOCKED_EXIT));
+    ready.reject(new StartFailed(exitText(exit), locked));
   });
   ready.promise.then(
     () => clearTimeout(timer),
@@ -169,7 +204,7 @@ function spawnCore(
     close: () => {
       if (child.connected) child.send(CLOSE, () => {});
     },
-    kill: killTree,
+    kill,
   };
 }
 
@@ -220,6 +255,8 @@ export function forkedCore(options: {
   let stops = 0;
   let crashes = 0;
   let lastCrash: number | undefined;
+  /** No core starts before this, whoever asks: each crash in a row makes the next start wait longer. */
+  let notBefore = 0;
   const listeners = new Set<() => void>();
   const become = (next: typeof state) => {
     state = next;
@@ -239,18 +276,16 @@ export function forkedCore(options: {
     crashes++;
     if (lastCrash !== undefined && now - lastCrash < REPEAT_MS) safe = true;
     lastCrash = now;
-    const count = crashes;
+    const restartIn =
+      crashes > MAX_RESTARTS ? undefined : crashes === 1 ? 0 : 1000 * 2 ** (crashes - 2);
+    notBefore = now + (restartIn ?? GIVEN_UP_MS);
     const what = child.lost ? "it stopped answering" : `it crashed (${exitText(exit)})`;
     recovery = { safe, reason: what, at: now };
     // The stack it printed as it died can arrive after its exit.
     void settled().then(() => {
       const reason = `${what}${tailText(tail)}`;
       if (recovery?.at === now) recovery = { safe, reason, at: now };
-      options.onCrash({
-        reason,
-        safe,
-        restartIn: count > MAX_RESTARTS ? undefined : count === 1 ? 0 : 1000 * 2 ** (count - 2),
-      });
+      options.onCrash({ reason, safe, restartIn });
     });
   };
 
@@ -329,7 +364,21 @@ export function forkedCore(options: {
   };
 
   return {
-    start: () => inTurn(start),
+    start: async () => {
+      const asked = stops;
+      // Outside the turns, so a stop never waits for it.
+      for (let wait = notBefore - Date.now(); wait > 0; wait = notBefore - Date.now()) {
+        if (wait > LONGEST_WAIT_MS)
+          throw new Error(`the core keeps crashing · next try in ${Math.ceil(wait / 1000)}s`);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        if (stops !== asked) break;
+      }
+      return inTurn(() => {
+        // A stop asked for since then came for this start too.
+        if (stops !== asked) throw new Error("Monchu's core was stopped");
+        return start();
+      });
+    },
     replace: () => {
       stopping();
       return inTurn(async () => {
@@ -339,6 +388,7 @@ export function forkedCore(options: {
         recovery = undefined;
         crashes = 0;
         lastCrash = undefined;
+        notBefore = 0;
         await start();
       });
     },

@@ -10,6 +10,7 @@ import {
   createWorkerTools,
   listWorkers,
   messageWorker,
+  moveWorker,
   reopenWorker,
   startWorker,
   WorkersDoc,
@@ -220,6 +221,56 @@ describe("background workers", () => {
     await front.wait(context);
     await root.waitForIdle(context);
     expect(await reports(root)).toHaveLength(205);
+    expect(value.reports).toEqual([]);
+    await harness.close(context);
+  }, 60_000);
+
+  it("withdraws every queued report of a stopped worker, beyond the recent window too, and no other's", async () => {
+    const value = await setup();
+    const held = Promise.withResolvers<void>();
+    value.faux.setResponses(
+      Array.from({ length: 420 }, () => async (request) => {
+        if (textOf(lastMessage(request.messages)) === "hold front") await held.promise;
+        return fauxAssistantMessage([fauxText("done")]);
+      }),
+    );
+    const { harness, root } = await open(value);
+    const { id: second } = await harness.commit(
+      (tx) => tx.createConversation({ ownership: { kind: "ownerless" } }),
+      context,
+    );
+    const front = await root.submit({ type: "input", content: "hold front" }, context);
+    for (const name of ["w", "other"]) {
+      await root.commit(
+        (tx) => startWorker(tx, root.id, name, "work", value.directory, `${name}:0`, fauxRole),
+        context,
+      );
+      await harness.waitForTask(await deliveryTaskId(harness, root.id, -1), context);
+    }
+    for (let index = 1; index < 205; index++) {
+      await root.commit(
+        (tx) => messageWorker(tx, root.id, "w", "work", `w:${index}`, "steer"),
+        context,
+      );
+      await harness.waitForTask(await deliveryTaskId(harness, root.id, -1), context);
+    }
+    // A worker handed to another root left its report here, and a new one took its name.
+    await root.commit((tx) => moveWorker(tx, root.id, "other", second), context);
+    await root.commit(
+      (tx) => startWorker(tx, root.id, "other", "work", value.directory, "other:1", fauxRole),
+      context,
+    );
+    await harness.waitForTask(await deliveryTaskId(harness, root.id, -1), context);
+    expect(await queued(harness, root)).toHaveLength(207);
+    await stopWorker(harness, root.id, "w", context);
+    expect(await queued(harness, root)).toHaveLength(2);
+    await stopWorker(harness, root.id, "other", context);
+    expect((await queued(harness, root)).map((text) => parseWorkerNotice(text)?.name)).toEqual([
+      "other",
+    ]);
+    held.resolve();
+    await front.wait(context);
+    await settle(harness, root);
     expect(value.reports).toEqual([]);
     await harness.close(context);
   }, 60_000);

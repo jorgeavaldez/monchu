@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { takeLock } from "../src/core/lock.ts";
 import {
@@ -51,6 +52,49 @@ describe("monchu update", () => {
     } finally {
       await unlock();
     }
+  });
+
+  it("takes a home and a link to it for one home, so two cores never open its store", async () => {
+    const { directory } = await setup();
+    const link = `${directory}-link`;
+    await symlink(directory, link, "junction");
+    const unlock = await takeLock(directory, "core");
+    try {
+      await expect(takeLock(link, "core")).rejects.toThrow("another Monchu core runs");
+      expect((await update(link, "1.2.0")).err).toContain("Monchu is running on");
+    } finally {
+      await unlock();
+    }
+    // Also a home that isn't there yet: its lock keeps its name once it is.
+    const first = await takeLock(join(link, "new"), "server");
+    try {
+      await mkdir(join(directory, "new"));
+      await expect(takeLock(join(link, "new"), "server")).rejects.toThrow("another Monchu server");
+    } finally {
+      await first();
+      await rm(link);
+    }
+  });
+
+  it("never opens a home that a Monchu from before these locks still runs", async () => {
+    const { directory } = await setup();
+    const owner = new DatabaseSync(join(directory, "owner.sqlite"));
+    owner.exec("BEGIN EXCLUSIVE");
+    try {
+      for (const role of ["core", "server"] as const)
+        await expect(takeLock(directory, role)).rejects.toThrow("an older Monchu still runs");
+      expect((await update(directory, "1.2.0")).err).toContain("Monchu is running on");
+    } finally {
+      owner.close();
+    }
+    await (
+      await takeLock(directory, "core")
+    )();
+    // Once it is gone its file is only a leftover: a damaged one holds nothing up.
+    await writeFile(join(directory, "owner.sqlite"), "not a database");
+    await (
+      await takeLock(directory, "core")
+    )();
   });
 
   it("leaves a checkout alone and names the release to switch to", async () => {

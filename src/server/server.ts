@@ -69,6 +69,7 @@ export async function runServer(options: {
       });
       if (restartIn === undefined) {
         options.say("the core keeps crashing: the next client that needs it starts it");
+        server.releaseCore();
         return;
       }
       const timer = setTimeout(() => {
@@ -182,10 +183,11 @@ export async function runServer(options: {
     return end;
   } finally {
     for (const timer of restarts) clearTimeout(timer);
-    // Clients first, so none starts the core again, nor the server itself; then the core closes gracefully.
+    // Nothing starts the core again, though a service manager's signal may have ended it already and a client that no
+    // longer answers holds its socket open; then clients close, and the core, gracefully.
+    server.retire();
     await site?.close().catch(() => {});
     for (const close of closers.toReversed()) await close().catch(() => {});
-    server.retire();
     await core.stop().catch(() => {});
     await server.close();
     await log.flushed();

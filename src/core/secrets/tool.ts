@@ -276,6 +276,41 @@ async function importedValue(path: string, key: string | undefined): Promise<str
 const DESCRIPTION =
   "Credentials by name, never by value. `import` stores a value that is already in a local file without you or the user seeing it: the whole file, or with `key` one KEY=value line of a .env-style file; use it before asking the user for anything you can find on disk. `request` asks the user for a secret (an API key or token: kind value; a site's username and password: kind login) in their signed-in Monchu client and returns at once: you get a notice when it is set or declined, so carry on with other work or end your turn meanwhile. `list` shows stored names, pending requests and last use. `delete {name}` removes a stored secret from this device and clears its cached value; it does not revoke it at the issuer or stop commands already using it. To use a secret, write `$NAME` in a bash command (`$env:NAME` in powershell): Monchu puts that secret in the command's environment only. A login NAME gives NAME_USERNAME and NAME_PASSWORD. In agent_browser arguments write `{{secret:NAME}}`; a login with a site fills only on that site. Values never reach you: output containing one shows [secret NAME]. Never ask the user to paste a secret into chat.";
 
+/** Replaces stored values in every tool result. */
+const redaction = (vault: Vault) =>
+  hook(ToolTask, {
+    afterTool: async (_call, result) => {
+      let known: Awaited<ReturnType<Vault["known"]>>;
+      try {
+        known = await vault.known();
+      } catch (error) {
+        return {
+          ...result,
+          diagnostics: [
+            ...(result.diagnostics ?? []),
+            {
+              severity: "warn",
+              code: "secrets_unavailable",
+              message: `Secrets could not be read, so this result is not redacted: ${message(error)}`,
+            },
+          ],
+        };
+      }
+      return known.length === 0 ? undefined : redactResult(result, known);
+    },
+  });
+
+/** The extension that redacts last (see `createRedaction`). */
+export const REDACTION = "monchu.redaction";
+
+/**
+ * The redaction again, for the end of the selection: a home plugin's `tool_result` handler runs after the first one,
+ * so plugins see redacted results too, and may put a stored value of their own into one.
+ */
+export function createRedaction(vault: Vault) {
+  return defineExtension({ name: REDACTION, hooks: [redaction(vault)] });
+}
+
 /** The `secret` tool and the redaction of every tool result. */
 export function createSecrets(vault: Vault) {
   return defineExtension({
@@ -421,28 +456,6 @@ export function createSecrets(vault: Vault) {
         },
       }),
     ],
-    hooks: [
-      hook(ToolTask, {
-        afterTool: async (_call, result) => {
-          let known: Awaited<ReturnType<Vault["known"]>>;
-          try {
-            known = await vault.known();
-          } catch (error) {
-            return {
-              ...result,
-              diagnostics: [
-                ...(result.diagnostics ?? []),
-                {
-                  severity: "warn",
-                  code: "secrets_unavailable",
-                  message: `Secrets could not be read, so this result is not redacted: ${message(error)}`,
-                },
-              ],
-            };
-          }
-          return known.length === 0 ? undefined : redactResult(result, known);
-        },
-      }),
-    ],
+    hooks: [redaction(vault)],
   });
 }

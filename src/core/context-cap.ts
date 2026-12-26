@@ -152,11 +152,17 @@ export class ContextCap {
     if (percent === undefined || tokens <= (window * percent) / 100) return;
     // The answer's commit may come before the one that ends its run.
     await conversation.waitForIdle(this.context);
-    const live = await this.harness.snapshot(LiveDoc, id, this.context);
+    let live = await this.harness.snapshot(LiveDoc, id, this.context);
+    // One compaction at a time: one that runs already (the run's own, a user's /compact) does it, unless it fails.
+    if (live?.compactions?.length) {
+      for (const { taskId } of live.compactions)
+        await this.harness.waitForTask(taskId, this.context);
+      live = await this.harness.snapshot(LiveDoc, id, this.context);
+      if (live?.compactionFailure === undefined || live.compactions?.length) return;
+    }
+    // A run or queued input is work in flight.
     const inbox = await this.harness.snapshot(InboxDoc, id, this.context);
-    // A run or queued input is work in flight; one compaction at a time, a user's /compact or Durable's own included.
-    if (live?.run !== undefined || (inbox?.items.length ?? 0) > 0 || live?.compactions?.length)
-      return;
+    if (live?.run !== undefined || (inbox?.items.length ?? 0) > 0) return;
     const roots = await this.harness.snapshot(RootsDoc, this.context);
     const front = roots !== undefined && rootRecord(roots, id) !== undefined;
     const task = await conversation.compact(

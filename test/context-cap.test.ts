@@ -105,13 +105,16 @@ describe("context cap", () => {
   );
 
   it.each([
-    [[], true],
-    [["off"], false],
-    [["off here"], false],
+    [[], 6, true],
+    [["off"], 5, false],
+    [["off here"], 5, false],
+    [["off"], 12, true],
   ])(
-    "after /autocompact %j, a long run that passes the cap compacts between its steps and goes on: %s",
-    async (toggles, compacts) => {
-      // The cap is 40% of 200000 tokens. Each step adds about 25000, so the run passes it and stays under the window.
+    "after /autocompact %j, a run of %i steps past the cap compacts between them and goes on: %s",
+    async (toggles, length, compacts) => {
+      // The cap is 40% of 200000 tokens. Five or six steps of about 25000 pass it and stay under the window. Twelve of
+      // about 50000 would not: then the run compacts whatever /autocompact says, before a request outgrows the window.
+      const step = "y".repeat(length === 12 ? 200_000 : 100_000);
       const value = await setup({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
       const settings = resolveSettings({ compaction: { maxContextPercent: 40 } });
       value.registry.install(createContext(value.directory, {}).extension);
@@ -124,7 +127,7 @@ describe("context cap", () => {
               description: "Big",
               parameters: Type.Object({}),
               outputLimits: { maxBytes: 1_000_000, maxLines: 10 },
-              execute: async () => ({ output: [{ type: "text", text: "y".repeat(100_000) }] }),
+              execute: async () => ({ output: [{ type: "text", text: step }] }),
             }),
           ],
         }),
@@ -135,7 +138,7 @@ describe("context cap", () => {
         if (textOf(lastMessage(request.messages)).startsWith("<conversation>"))
           return fauxAssistantMessage([fauxText("the summary")]);
         sizes.push(JSON.stringify(request.messages).length / 4);
-        return ++steps <= 6
+        return ++steps <= length
           ? fauxAssistantMessage([fauxToolCall("big", {})], { stopReason: "toolUse" })
           : fauxAssistantMessage([fauxText("finished")]);
       });
@@ -163,14 +166,133 @@ describe("context cap", () => {
       ).wait(context);
       // One run, never cut: it took every step and answered.
       expect(settled.status).toBe("done");
-      expect(steps).toBe(7);
+      expect(steps).toBe(length + 1);
       const { head } = await root.context(context);
       expect(head?.kind).toBe(compacts ? "pi.compaction" : undefined);
-      expect(Math.max(...sizes) < 120_000).toBe(compacts);
+      expect(Math.max(...sizes) < (toggles.length > 0 ? 190_000 : 120_000)).toBe(
+        compacts || length === 5,
+      );
       expect(value.reports).toEqual([]);
       await harness.close(context);
     },
   );
+
+  it.each([
+    ["once", 1, 7, 72_000, "pi.compaction"],
+    // Small steps, up to the last ones before a request would wait for a summary.
+    ["each time", 100, 33, 20_000, undefined],
+  ])(
+    "finishes a run past the cap whose summary fails %s",
+    async (_label, failures, length, size, compacted) => {
+      const value = await setup({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
+      const settings = resolveSettings({ compaction: { maxContextPercent: 20 } });
+      value.registry.install(createContext(value.directory, {}).extension);
+      value.registry.install(
+        defineExtension({
+          name: "test.big",
+          tools: [
+            defineTool({
+              name: "big",
+              description: "Big",
+              parameters: Type.Object({}),
+              outputLimits: { maxBytes: 1_000_000, maxLines: 10 },
+              execute: async () => ({ output: [{ type: "text", text: "y".repeat(size) }] }),
+            }),
+          ],
+        }),
+      );
+      let steps = 0;
+      let summaries = 0;
+      route(value.faux, (request) => {
+        if (textOf(lastMessage(request.messages)).startsWith("<conversation>")) {
+          return ++summaries <= failures
+            ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" })
+            : fauxAssistantMessage([fauxText("the summary")]);
+        }
+        return ++steps <= length
+          ? fauxAssistantMessage([fauxToolCall("big", {})], { stopReason: "toolUse" })
+          : fauxAssistantMessage([fauxText("finished")]);
+      });
+      const { harness, root } = await open(
+        value,
+        harnessSettings(
+          { settings, defaults: () => value.registry.snapshot().installed() },
+          value.models,
+        ),
+      );
+      const run = await (
+        await root.submit({ type: "input", content: "go" }, context)
+      ).wait(context);
+      expect(run.status).toBe("done");
+      expect(steps).toBe(length + 1);
+      // Tried again as the context grows, about every 32000 tokens, not at each request.
+      expect(summaries).toBeGreaterThan(1);
+      expect(summaries).toBeLessThan(6);
+      expect((await root.context(context)).head?.kind).toBe(compacted);
+      await harness.close(context);
+    },
+  );
+
+  it("compacts after an answer past the cap when the run's own summary fails late", async () => {
+    const value = await setup({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
+    const settings = resolveSettings({ compaction: { maxContextPercent: 20 } });
+    value.registry.install(createContext(value.directory, {}).extension);
+    value.registry.install(
+      defineExtension({
+        name: "test.big",
+        tools: [
+          defineTool({
+            name: "big",
+            description: "Big",
+            parameters: Type.Object({}),
+            outputLimits: { maxBytes: 1_000_000, maxLines: 10 },
+            execute: async () => ({ output: [{ type: "text", text: "y".repeat(100_000) }] }),
+          }),
+        ],
+      }),
+    );
+    const answered = Promise.withResolvers<void>();
+    let steps = 0;
+    let summaries = 0;
+    route(value.faux, async (request) => {
+      if (textOf(lastMessage(request.messages)).startsWith("<conversation>")) {
+        if (++summaries > 1) return fauxAssistantMessage([fauxText("the summary")]);
+        await answered.promise;
+        return fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" });
+      }
+      return ++steps <= 3
+        ? fauxAssistantMessage([fauxToolCall("big", {})], { stopReason: "toolUse" })
+        : fauxAssistantMessage([fauxText("finished")]);
+    });
+    const { harness, root } = await open(
+      value,
+      harnessSettings(
+        { settings, defaults: () => value.registry.snapshot().installed() },
+        value.models,
+      ),
+    );
+    const cap = new ContextCap(
+      harness,
+      value.models,
+      () => 20,
+      () => true,
+      () => {},
+      context,
+    );
+    const commits = harness.observeCommits({
+      end: () => {},
+      advance: (publication) => cap.observe(publication),
+    });
+    await (await root.submit({ type: "input", content: "go" }, context)).wait(context);
+    // Late: once whoever watches the answer has looked at the conversation.
+    await root.waitForIdle(context);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(summaries).toBe(1);
+    answered.resolve();
+    await waitFor(async () => (await root.context(context)).head?.kind === "pi.compaction");
+    commits.detach();
+    await harness.close(context);
+  });
 
   it("never compacts into a running turn: it summarizes only while idle, and a run keeps one context", async () => {
     // The faux model counts about four characters a token: 360000 characters take this one past 40% of the window

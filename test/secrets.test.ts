@@ -2,7 +2,7 @@ import { fauxAssistantMessage, fauxToolCall, type FauxResponseStep } from "@eare
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -144,6 +144,27 @@ describe("vault", () => {
     expect((await again.list()).map(({ name }) => name)).toEqual(["KEEP"]);
     expect(await again.resolve(["TOKEN", "SHOP_PASSWORD"], use)).toEqual({});
     expect(await readFile(join(dir, "index.json"), "utf8")).not.toMatch(/TOKEN|SHOP/);
+  });
+
+  it("still redacts what the store holds when the index is damaged", async () => {
+    const store = new MemoryStore();
+    const dir = join(await mkdtemp(join(tmpdir(), "monchu-vault-")), "secrets");
+    await new Vault(dir, { store }).set({ name: "TOKEN", kind: "value", value: "token-value-1" });
+    for (const text of [
+      "{not json",
+      "{}",
+      JSON.stringify({ secrets: [] }),
+      JSON.stringify({ secrets: { TOKEN: { kind: "value" } } }),
+    ]) {
+      await writeFile(join(dir, "index.json"), text);
+      expect(await new Vault(dir, { store }).known()).toEqual([
+        { key: "TOKEN", value: "token-value-1" },
+      ]);
+    }
+    // Something in its place that no one can read.
+    await rm(join(dir, "index.json"));
+    await mkdir(join(dir, "index.json"));
+    expect(await new Vault(dir, { store }).known()).toHaveLength(1);
   });
 
   it("finishes an in-flight read before delete, never caching or auditing a deleted value afterward", async () => {

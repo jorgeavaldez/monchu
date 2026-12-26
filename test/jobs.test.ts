@@ -52,13 +52,21 @@ describe("cron", () => {
     expect(() => nextSlot(parseCron("0 0 30 2 *"), at)).toThrow(/no upcoming slot/);
   });
 
-  it("skips a slot that a DST gap removes", () => {
+  it("skips a slot that a DST gap removes, and never goes back in the hour one repeats", () => {
     const tz = process.env.TZ;
     process.env.TZ = "America/New_York";
     try {
       expect(
         new Date(nextSlot(parseCron("30 2 * * *"), local("2026-03-08T00:00:00"))).getDate(),
       ).toBe(9);
+      // The hour the clock repeats in autumn: 01:02 EST, whose next minute isn't 01:03 EDT, an hour ago.
+      const second = Date.UTC(2026, 10, 1, 6, 2, 12);
+      expect(nextSlot(parseCron("* * * * *"), second)).toBe(Date.UTC(2026, 10, 1, 6, 3));
+      expect(nextSlot(parseCron("0 3 * * *"), second)).toBe(Date.UTC(2026, 10, 1, 8));
+      // 01:30 comes twice that night: a job for every hour runs at both, one for 01:30 at the first.
+      const first = Date.UTC(2026, 10, 1, 5, 30);
+      expect(nextSlot(parseCron("30 * * * *"), first)).toBe(Date.UTC(2026, 10, 1, 6, 30));
+      expect(nextSlot(parseCron("30 1 * * *"), first)).toBe(Date.UTC(2026, 10, 2, 6, 30));
     } finally {
       if (tz === undefined) delete process.env.TZ;
       else process.env.TZ = tz;
@@ -288,6 +296,29 @@ describe("jobs", () => {
     await harness.close(context);
   });
 
+  it("keeps running a job past the runs one runner task serves, with a task that doesn't grow for good", async () => {
+    const value = await withJobs();
+    const { harness, root } = await open(value);
+    await send(root, "watch");
+    const job = async () => (await harness.snapshot(JobsDoc, context))?.jobs[0];
+    await waitFor(async () => (await job())?.runs === 1);
+    const first = (await job())?.taskId;
+    for (let runs = 2; runs <= 102; runs++) {
+      await harness.commit((tx) => value.jobs.controlJob(tx, "pr", "run_now"), context);
+      await waitFor(async () => (await job())?.runs === runs);
+    }
+    const now = await job();
+    expect(now?.taskId).not.toBe(first);
+    expect(now).toMatchObject({ status: "active", runs: 102 });
+    expect(now?.nextAt).toBeGreaterThan(Date.now());
+    assert(first !== undefined);
+    expect((await harness.getTask(first, context))?.state).toMatchObject({
+      status: "terminal",
+      outcome: { status: "completed" },
+    });
+    await harness.close(context);
+  }, 60_000);
+
   it("keeps a job across restart, and pauses, resumes and deletes it", async () => {
     const value = await withJobs();
     let { harness, root } = await open(value);
@@ -335,7 +366,12 @@ describe("jobs", () => {
     await harness.abortTask(job.taskId, context);
     await harness.waitForTask(job.taskId, context);
     const other = { ...job, name: "other" };
-    await harness.commit(async (tx) => void (await tx.doc(JobsDoc)).jobs.push(other), context);
+    await harness.commit(async (tx) => {
+      const { jobs } = await tx.doc(JobsDoc);
+      jobs.push(other);
+      // It ended on a slot, whose run may be what ended it.
+      for (const each of jobs) each.nextAt = Date.now() - 3_600_000;
+    }, context);
     expect((await harness.snapshot(JobsDoc, context))?.jobs[0]?.status).toBe("active");
     expect(await harness.commit((tx) => value.jobs.reviveJobs(tx), context)).toEqual([
       "pr",
@@ -344,6 +380,12 @@ describe("jobs", () => {
     const revived = (await harness.snapshot(JobsDoc, context))?.jobs[0];
     assert(revived !== undefined);
     expect(revived.taskId).not.toBe(job.taskId);
+    // It waits for the next slot instead of running that one again.
+    expect(revived.nextAt).toBeGreaterThan(Date.now());
+    await waitFor(
+      async () => (await harness.getTask(revived.taskId, context))?.state.status === "sleeping",
+    );
+    expect((await harness.snapshot(JobsDoc, context))?.jobs[0]?.runs).toBe(job.runs);
     // The new runner takes run now, as the old one would have.
     await writeFile(join(value.directory, "state.txt"), "merged\n");
     await send(root, "poll pr");

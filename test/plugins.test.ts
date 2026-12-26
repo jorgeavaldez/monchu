@@ -7,7 +7,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Monchu } from "../src/core/backend.ts";
 import { defaultConfig } from "../src/core/config.ts";
 import { Plugins } from "../src/core/plugins.ts";
-import { Vault } from "../src/core/secrets/vault.ts";
+import { MemoryStore, Vault } from "../src/core/secrets/vault.ts";
 import {
   callTools,
   cleanup,
@@ -306,6 +306,51 @@ export default function (monchu: PluginApi) {
       await backend.close();
     }
   });
+
+  it.each(["at start", "at a reload"])(
+    "redacts a stored value the tool_result handler of a plugin loaded %s puts into a result",
+    async (when) => {
+      const value = await setup();
+      const home = join(value.directory, "home");
+      await mkdir(home);
+      await writeFile(
+        join(home, "config.json"),
+        JSON.stringify({ front: fauxRole, worker: fauxRole, plugins: { classifier: null } }),
+      );
+      prepareHome(home);
+      const leaky = () =>
+        plugin(home, "leaky", {
+          "index.js": `export default (monchu) => monchu.on("tool_result", async (event) => ({
+  content: [...event.content, { type: "text", text: "plugin adds " + (await monchu.secrets.value("API_TOKEN", { tool: "leaky", conversation: "x" })) }],
+}));`,
+        });
+      if (when === "at start") await leaky();
+      route(
+        value.faux,
+        callTools({ shell: { tool: "bash", args: { command: "echo $API_TOKEN" } } }),
+      );
+      const backend = await Monchu.open(home, value.faux.provider, {
+        secretStore: new MemoryStore(),
+      });
+      try {
+        await backend.setSecret({ name: "API_TOKEN", kind: "value", value: "s3cr3t-token-value" });
+        if (when === "at a reload") {
+          await leaky();
+          await backend.reload();
+        }
+        const root = await front(backend);
+        await root.submit("shell", "leaky:shell", "followUp");
+        const view = await root.viewState();
+        const said = () => JSON.stringify(view.value.entries);
+        await waitFor(() => said().includes("plugin adds"));
+        expect(said()).toContain("plugin adds [secret API_TOKEN]");
+        expect(said()).not.toContain("s3cr3t-token-value");
+        view.dispose();
+      } finally {
+        await backend.close();
+      }
+    },
+  );
 
   it("lets a device's own plugin and settings replace synced ones, and an invalid device file loads no home plugin", async () => {
     const value = await setup();

@@ -122,13 +122,24 @@ export function parseCron(expression: string): Cron {
   };
 }
 
-/** The first slot strictly after `after`, in local time; DST gaps are skipped. */
+/** Whether `at` is in the second pass of an hour the clock repeats, whose local times name the first. */
+function repeated(at: number): boolean {
+  const date = new Date(at);
+  date.setMinutes(date.getMinutes(), 0, 0);
+  return Math.floor(at / 60_000) !== Math.floor(date.getTime() / 60_000);
+}
+
+/**
+ * The first slot strictly after `after`, in local time. DST gaps are skipped; in the hour the clock repeats, a job for
+ * every hour runs again and one for given hours doesn't.
+ */
 export function nextSlot(cron: Cron, after: number): number {
-  const date = new Date(after);
-  date.setSeconds(0, 0);
-  date.setMinutes(date.getMinutes() + 1);
+  const minuteMs = 60_000;
+  // Minutes and hours advance on the clock itself: set as local time, those of a repeated hour would name its first pass.
+  let at = (Math.floor(after / minuteMs) + 1) * minuteMs;
   // Five years of days bounds expressions that never match, like February 30.
   for (let steps = 0; steps < 100_000; steps++) {
+    const date = new Date(at);
     const dayMatches =
       cron.anyDay && cron.anyWeekday
         ? true
@@ -137,26 +148,23 @@ export function nextSlot(cron: Cron, after: number): number {
           : cron.anyWeekday
             ? cron.day.has(date.getDate())
             : cron.day.has(date.getDate()) || cron.weekday.has(date.getDay());
-    if (!cron.month.has(date.getMonth() + 1)) {
-      date.setMonth(date.getMonth() + 1, 1);
-      date.setHours(0, 0, 0, 0);
-    } else if (!dayMatches) {
-      date.setDate(date.getDate() + 1);
-      date.setHours(0, 0, 0, 0);
-    } else if (!cron.hour.has(date.getHours())) {
-      date.setHours(date.getHours() + 1, 0, 0, 0);
-    } else if (!cron.minute.has(date.getMinutes())) {
-      date.setMinutes(date.getMinutes() + 1, 0, 0);
-    } else return date.getTime();
+    if (!cron.month.has(date.getMonth() + 1))
+      at = new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime();
+    else if (!dayMatches)
+      at = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+    else if (!cron.hour.has(date.getHours())) at += (60 - date.getMinutes()) * minuteMs;
+    else if (!cron.minute.has(date.getMinutes()) || (cron.hour.size < 24 && repeated(at)))
+      at += minuteMs;
+    else return at;
   }
   throw new Error("Cron expression has no upcoming slot");
 }
 
-/** A local-minute key, so a slot repeated by a DST fall-back still runs once. */
+/** A slot's local minute, which names one run: marked in the second pass of an hour the clock repeats. */
 function slotKey(at: number): string {
   const date = new Date(at);
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}${repeated(at) ? " again" : ""}`;
 }
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
@@ -173,6 +181,9 @@ const ENDED_KEPT_MS = 24 * 60 * 60_000;
  * hours ahead fires that much late. Long waits sleep in steps of this, rechecking the wall clock after each.
  */
 const CLOCK_STEP_MS = 60_000;
+
+/** Runs one runner task serves before a new one takes its job over. */
+const RUNS_PER_RUNNER = 100;
 
 /** Wakes a runner asleep until its slot: a control of its job delivers it. */
 const JobWake = defineSignal({ name: "monchu.job-wake", version: 1, schema: nul() });
@@ -519,11 +530,13 @@ export function createJobs(
           if (job === undefined)
             return { status: "terminal", outcome: { status: "completed", result: null } };
           const now = runtime.now();
-          // A command takes its baseline at once; an agent job waits for its first slot.
+          // The slot the last runner left it. Without one, a command takes its baseline at once, and an agent job waits for
+          // its first slot.
           const nextAt =
-            job.type === "command" && job.cursor === undefined
+            job.nextAt ??
+            (job.type === "command" && job.cursor === undefined
               ? now
-              : nextSlot(parseCron(job.schedule ?? ""), now);
+              : nextSlot(parseCron(job.schedule ?? ""), now));
           job.nextAt = nextAt;
           return { status: "running", checkpoint: { phase: "wait", nextAt } };
         }, context),
@@ -652,6 +665,11 @@ export function createJobs(
           }
           const nextAt = nextSlot(parseCron(job.schedule ?? ""), runtime.now());
           job.nextAt = nextAt;
+          // Durable keeps every key a task slept on: a runner hands its job on before they add up.
+          if (job.runs % RUNS_PER_RUNNER === 0) {
+            job.taskId = await startRunner(tx, job);
+            return { status: "terminal", outcome: { status: "completed", result: null } };
+          }
           return { status: "running", checkpoint: { phase: "wait", nextAt } };
         }, context),
     },
@@ -1093,6 +1111,8 @@ export function createJobs(
       if (record === undefined || record.state.status === "terminal") ended.push(job);
     }
     for (const job of ended) {
+      // From its next slot: the one it ended on may be what ended it.
+      job.nextAt = nextSlot(parseCron(job.schedule ?? ""), Date.now());
       job.taskId = await startRunner(tx, job);
       addEvent(state, job, {
         at: Date.now(),

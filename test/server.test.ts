@@ -1,11 +1,15 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { mkdir, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { connectRemote } from "../src/api/connect.ts";
 import { CoreLink, Server, Session, type Principal } from "../src/api/contract.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { openServerHost } from "../src/server/host.ts";
+import { runServer } from "../src/server/server.ts";
+import { socketPath } from "../src/server/socket.ts";
 import { Log } from "../src/telemetry/log.ts";
 import { presentation } from "../src/ui/state.ts";
 import {
@@ -13,11 +17,13 @@ import {
   context,
   fauxRole,
   front,
+  logText,
   memoryCore,
   memoryDial,
   prepareHome,
   route,
   setup,
+  smokeHome,
   textOf,
   waitFor,
 } from "./support.ts";
@@ -275,5 +281,117 @@ describe("server after a lost core link", () => {
     } finally {
       await close();
     }
+  }, 30_000);
+
+  it("starts no core for an ask that waited on the lost one while the server began to stop", async () => {
+    const { core, server, attach, close } = await openServer();
+    try {
+      const { client, close: detach } = await attach({
+        kind: "client",
+        connection: "a",
+        person: true,
+      });
+      await client.currentRoot();
+      (await core.start()).close();
+      // The client's references ask for a core again, and wait a moment for this one to end.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      server.retire();
+      await core.stop();
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      expect(core.starts).toBe(1);
+      await detach();
+    } finally {
+      await close();
+    }
+  }, 30_000);
+});
+
+/**
+ * A server in this process over real smoke cores. Each core adds a line to `starts` once it is ready, and ends once
+ * `end` exists, with that file's exit code.
+ */
+async function serveCores(ends: number | undefined) {
+  const home = await smokeHome();
+  const starts = join(home, "starts.txt");
+  const end = join(home, "end.txt");
+  const entry = join(home, "core.mjs");
+  const main = new URL("../src/main.ts", import.meta.url).href;
+  await writeFile(
+    entry,
+    `import { appendFileSync, existsSync, readFileSync } from "node:fs";
+for (const key of Object.keys(process.env)) if (key.startsWith("MONCHU_") && key !== "MONCHU_RECOVERY") delete process.env[key];
+Object.assign(process.env, { MONCHU_DEV_FAUX: "1", MONCHU_DEV_HOME: ${JSON.stringify(home)}, PI_OFFLINE: "1" });
+const send = process.send.bind(process);
+process.send = (message, ...rest) => {
+  if (message === "monchu:ready") {
+    appendFileSync(${JSON.stringify(starts)}, "start\\n");
+    // Once its link is up, as a core that fails while it works.
+    setTimeout(() => setInterval(() => existsSync(${JSON.stringify(end)}) && process.exit(Number(readFileSync(${JSON.stringify(end)}, "utf8"))), 20), 500);
+  }
+  return send(message, ...rest);
+};
+await import(${JSON.stringify(main)});
+`,
+  );
+  if (ends !== undefined) await writeFile(end, String(ends));
+  const signal = Promise.withResolvers<string>();
+  const said: string[] = [];
+  const ended = runServer({
+    home,
+    mode: "serve",
+    web: false,
+    core: { entry, args: ["__core"] },
+    firstCoreEnv: {},
+    env: {},
+    signal: signal.promise,
+    say: (line) => said.push(line),
+  });
+  return {
+    home,
+    said,
+    ended,
+    signal: signal.resolve,
+    endCore: (code: number) => writeFile(end, String(code)),
+    starts: async () => (await readFile(starts, "utf8").catch(() => "")).split("\n").length - 1,
+  };
+}
+
+describe("supervising the core", () => {
+  it("waits longer before each start of a core that keeps crashing, and leaves it after five", async () => {
+    const began = Date.now();
+    const server = await serveCores(1);
+    try {
+      const crashes = async () =>
+        (await logText(server.home)).split("\n").filter((line) => line === "core crashed").length;
+      await waitFor(() => server.said.some((line) => line.includes("keeps crashing")), 60_000);
+      expect(await crashes()).toBe(6);
+      // Its waits alone, one to eight seconds, add up to fifteen.
+      expect(Date.now() - began).toBeGreaterThan(15_000);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      expect(await server.starts()).toBe(6);
+    } finally {
+      server.signal("SIGTERM");
+      await server.ended;
+    }
+  }, 120_000);
+
+  it("starts no core while it stops, when the signal ended the core too and a client no longer answers", async () => {
+    const server = await serveCores(undefined);
+    await waitFor(() => server.said.some((line) => line.startsWith("core ready")), 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    // A client that never answers a close, like a page on a phone that sleeps.
+    const silent = connect(socketPath(server.home));
+    silent.on("error", () => {});
+    silent.write(
+      "GET /api HTTP/1.1\r\nHost: monchu\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n",
+    );
+    await once(silent, "data");
+    await server.endCore(0);
+    server.signal("SIGTERM");
+    await server.ended;
+    silent.destroy();
+    // A core started meanwhile would be ready by now.
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    expect(await server.starts()).toBe(1);
   }, 30_000);
 });

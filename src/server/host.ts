@@ -117,6 +117,8 @@ export type ServerHost = {
   readonly host: CoreHost;
   /** Start the core now, as `serve` does, rather than when a client first needs it. */
   startCore(): Promise<void>;
+  /** Leave the core to the clients that need it: it crashed too often for the server to keep starting it. */
+  releaseCore(): void;
   /** Start no core any more, for anyone: the server stops. Call it before stopping the core. */
   retire(): void;
   readonly ingress: Ingress;
@@ -170,12 +172,15 @@ export async function openServerHost(
     return entry;
   };
   let replacing: Promise<void> | undefined;
+  let retired = false;
   /**
    * After a start fails, the next waits: 2 s, doubling to a minute while it keeps failing. Every client asks for the core
    * (a page, each of its references), and a core that can't start must not be forked once per ask.
    */
   let failed: { reason: string; until: number; wait: number } | undefined;
   const start = async () => {
+    // Asked before each start: one that waited for a lost core may come here after the server began to stop.
+    if (retired) throw new Error("Monchu's server is stopping");
     if (failed !== undefined && Date.now() < failed.until)
       throw new Error(
         `${failed.reason} · next try in ${Math.ceil((failed.until - Date.now()) / 1000)}s`,
@@ -197,9 +202,7 @@ export async function openServerHost(
       if (core.status.state === "running") await new Promise((resolve) => setTimeout(resolve, 50));
       else return;
   };
-  let retired = false;
   const reach = async (): Promise<Link> => {
-    if (retired) throw new Error("Monchu's server is stopping");
     let current = await start();
     // A core that crashed closes its link first: its exit, which says it crashed, comes a moment later.
     if (current.closed) {
@@ -314,14 +317,20 @@ export async function openServerHost(
    * core's link only for a hold, and a core whose link nobody takes times out of it.
    */
   let link: { release(): void } | undefined;
+  const releaseCore = () => {
+    link?.release();
+    link = undefined;
+  };
   return {
     host,
+    releaseCore,
     retire: () => {
       retired = true;
-      link?.release();
-      link = undefined;
+      releaseCore();
     },
     startCore: async () => {
+      // The server's own start is due now, whatever wait earlier asks ran into.
+      failed = undefined;
       link ??= host.hold(CoreLink, {}, context);
       await reach();
       // Holds that found no core while it was down wait on the route: they try again now.

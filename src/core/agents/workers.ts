@@ -296,13 +296,18 @@ export async function stopWorker(
   await unhook();
   await worker.abort(context, { background: true });
   await unhook();
-  // What it posted that its parent has not read yet goes too.
+  // What it posted that its parent has not read yet goes too. Its reports are found in the queue itself: a long queue
+  // holds more of them than the records keep.
   await api.commit(async (tx) => {
-    const { deliveries } = await tx.doc(WorkersDoc, parentId);
     const updates = await tx.doc(WorkerUpdatesDoc, worker.id);
     const reports: string[] = [];
-    for (const item of deliveries)
-      if (item.name === name) reports.push(await reportRequestId(tx, parentId, item.taskId));
+    for (const { id } of (await tx.doc(InboxDoc, parentId)).items) {
+      const requestId = (await tx.submission(id))?.requestId;
+      // By its delivery, not its name: another worker may have had that before.
+      const taskId = Number(REPORT_ID.exec(requestId ?? "")?.[1]);
+      if (requestId === undefined || !isTaskId(taskId)) continue;
+      if ((await tx.task(taskId))?.conversationId === worker.id) reports.push(requestId);
+    }
     await withdrawQueued(tx, parentId, [...reports, ...updates.queued], false);
     updates.queued = [];
   }, context);
@@ -492,6 +497,14 @@ export const DELETED_FROM_QUEUE = "deleted";
  */
 async function reportWhenBusy(tx: Tx, parentId: ConversationId): Promise<WhenBusy> {
   return (await parentOf(tx, parentId)) === undefined ? "followUp" : "steer";
+}
+
+/** The request ID of a worker's report: its delivery's task, and which post of it this is. */
+const REPORT_ID = /^worker-report:(\d+)(?::\d+)?$/;
+
+/** Durable's task IDs are positive integers, branded only in types. */
+function isTaskId(value: number): value is TaskId {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 /**
@@ -826,7 +839,8 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
 const Delivery = deliveryTask();
 
 /**
- * Post a helper's notice to its worker as `requestId`, and watch the worker's answer for failures or explicit escalation. The notice wakes the worker, not its parent: ordinary answers stay local. The worker chooses to relay
+ * Post a helper's notice to its worker as `requestId`, and watch the worker's answer for failures or explicit
+ * escalation. The notice wakes the worker, not its parent: ordinary answers stay local. The worker chooses to relay
  * results with `post_update`. A direct ask answered in the same run still reports normally. `undefined` for a front,
  * which has no parent to tell.
  */

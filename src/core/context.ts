@@ -1,4 +1,9 @@
+import type { Context } from "@earendil-works/chord/context";
 import { cleanupSessionResources, type Message, type Models } from "@earendil-works/pi-ai";
+import {
+  calculateContextTokens,
+  estimateMessageTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
 import {
   CompactionTask,
   DEFAULT_COMPACTION_POLICY,
@@ -7,8 +12,10 @@ import {
   LiveDoc,
   ProviderDoc,
   section,
+  type ConversationId,
   type Extension,
   type HarnessSettings,
+  type HookApi,
 } from "@earendil-works/pi-durable";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -17,22 +24,24 @@ import { contextCapPercent, resolveSettings, type RunSettings, type Settings } f
 import { AutoCompactDoc, autoCompacts, CAP_COMPACTION } from "./context-cap.ts";
 import { formatSkillsForPrompt, loadSkills, type ResourceDiagnostic } from "./skills/index.ts";
 
-/** How far past a model's cap a run may get while its compaction runs beside it, before the next request waits. */
-const CAP_SLACK = DEFAULT_COMPACTION_POLICY.backgroundTokens;
+/** How far below the end of a model's window a compaction starts whatever turned the cap's off. */
+const WINDOW_ROOM = DEFAULT_COMPACTION_POLICY.backgroundTokens;
 
 /**
- * Where Durable compacts each model's conversations in the middle of a run, between two requests: at the model's cap,
- * beside the run, which goes on. `ContextCap` compacts at the end of an answer, while the prompt is still cached.
+ * Where Durable compacts each model's conversations in the middle of a run: at the model's cap, beside the run, which
+ * goes on. Only near the end of the window does a request wait for the summary, and fail without one. `ContextCap`
+ * compacts at the end of an answer, while the prompt is still cached.
  */
 function capPolicies(settings: Settings, models: Pick<Models, "getModels">) {
   return Object.fromEntries(
     models.getModels().flatMap(({ provider, id, contextWindow }) => {
       const percent = contextCapPercent(settings, contextWindow);
       if (percent === undefined) return [];
-      const reserveTokens = Math.floor(contextWindow * (1 - percent / 100)) - CAP_SLACK;
-      return reserveTokens <= settings.compaction.reserveTokens
-        ? []
-        : [[`${provider}/${id}`, { reserveTokens, backgroundTokens: CAP_SLACK }]];
+      const backgroundTokens =
+        contextWindow -
+        settings.compaction.reserveTokens -
+        Math.floor((contextWindow * percent) / 100);
+      return backgroundTokens <= WINDOW_ROOM ? [] : [[`${provider}/${id}`, { backgroundTokens }]];
     }),
   );
 }
@@ -82,12 +91,30 @@ export function harnessSettings(
   };
 }
 
-/** The size of the newest request among `messages`, with its reply. */
-function requestTokens(messages: readonly Message[]): number {
-  const reply = messages.findLast((message) => message.role === "assistant");
-  if (reply?.role !== "assistant") return 0;
-  const { input, cacheRead, cacheWrite, output } = reply.usage;
-  return input + cacheRead + cacheWrite + output;
+/**
+ * The size of a conversation's next request, as Durable measures it: the newest reply's usage and an estimate of what
+ * came after it, or of the whole context while no reply followed its head. `summarized`: what a compaction would replace.
+ */
+async function requestTokens(
+  api: HookApi,
+  summarized: readonly Message[],
+  context: Context,
+): Promise<number> {
+  let tokens = 0;
+  let cursor: Parameters<HookApi["entries"]>[2];
+  do {
+    const page = await api.entries({}, 100, cursor, context);
+    for (const entry of page.items) {
+      if (entry.head !== undefined) break;
+      for (const message of (entry.model ?? []).toReversed()) {
+        const usage = message.role === "assistant" ? calculateContextTokens(message.usage) : 0;
+        if (usage > 0) return tokens + usage;
+        tokens += estimateMessageTokens(message);
+      }
+    }
+    cursor = page.items.some((entry) => entry.head !== undefined) ? undefined : page.next;
+  } while (cursor !== undefined);
+  return tokens + summarized.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
 }
 
 function warning(diagnostic: ResourceDiagnostic): string {
@@ -120,6 +147,8 @@ export function createContext(
     fileURLToPath(new URL("../../skills/", import.meta.url)),
   ]);
   const settings = resolveSettings(runSettings);
+  /** The context's size at each conversation's last compaction in the middle of a run. */
+  const tried = new Map<ConversationId, number>();
   const skillPrompt = formatSkillsForPrompt(skills).trim();
   return {
     settings,
@@ -129,7 +158,9 @@ export function createContext(
       hooks: [
         hook(CompactionTask, {
           beforeCompact: async (compaction, api, context) => {
-            // Turned off with /autocompact: only a context about to fill the model's window compacts.
+            // Turned off with /autocompact, only a context about to fill the model's window compacts. After a summary
+            // that failed, the next waits until the context has grown, rather than fail again at each request.
+            const live = await api.snapshot(LiveDoc, api.conversationId, context);
             if (compaction.reason === "threshold") {
               const toggled = await api.snapshot(AutoCompactDoc, context);
               const { model } = await api.agent(context);
@@ -137,17 +168,28 @@ export function createContext(
                 model === undefined
                   ? undefined
                   : api.models.getModel(model.provider, model.modelId)?.contextWindow;
-              const room = settings.compaction.reserveTokens + CAP_SLACK;
+              const tokens = await requestTokens(api, compaction.messages, context);
+              const last =
+                live?.compactionFailure === undefined ? undefined : tried.get(api.conversationId);
+              // What a request may still fill before it must wait for a summary.
+              const left =
+                window === undefined ? 0 : window - settings.compaction.reserveTokens - tokens;
+              // One a request waits for already is needed, however this estimate reads.
+              const awaited = live?.compactions?.some(
+                ({ taskId, blocking }) => blocking && taskId === api.taskId,
+              );
               if (
-                !autoCompacts(toggled, api.conversationId, settings.autoCompact) &&
-                window !== undefined &&
-                requestTokens(compaction.messages) < window - room
+                awaited !== true &&
+                ((left > WINDOW_ROOM &&
+                  !autoCompacts(toggled, api.conversationId, settings.autoCompact)) ||
+                  (last !== undefined && tokens < last + WINDOW_ROOM))
               )
                 return { kind: "decline" as const };
+              tried.set(api.conversationId, tokens);
             }
             // Never cut a running turn short to compact: it keeps its request, and its provider notices the shorter
             // context once the summary is placed. The cap waits for the run's final answer instead.
-            if ((await api.snapshot(LiveDoc, api.conversationId, context))?.run !== undefined)
+            if (live?.run !== undefined)
               return compaction.instructions?.startsWith(CAP_COMPACTION)
                 ? { kind: "decline" as const }
                 : undefined;

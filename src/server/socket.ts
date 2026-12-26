@@ -2,19 +2,20 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { createHost, TellingLink, webSocketLink, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { Server, type Principal } from "../api/contract.ts";
 import WebSocket, { WebSocketServer } from "ws";
 import { connectRemote } from "../api/connect.ts";
+import { realHome } from "../core/lock.ts";
 import type { Log } from "../telemetry/log.ts";
 import type { Ingress } from "./host.ts";
 
 /** The owner's local socket: `<home>/run/monchu.sock`, or a named pipe on Windows, where sockets are not files. */
 export function socketPath(home: string): string {
   if (process.platform !== "win32") return join(home, "run", "monchu.sock");
-  return `\\\\.\\pipe\\monchu-${createHash("sha256").update(resolve(home)).digest("hex").slice(0, 16)}`;
+  return `\\\\.\\pipe\\monchu-${createHash("sha256").update(realHome(home)).digest("hex").slice(0, 16)}`;
 }
 
 /**
