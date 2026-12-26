@@ -54,7 +54,14 @@ import { parentOf, WorkersDoc } from "./agents/workers.ts";
 import { harnessSettings } from "./context.ts";
 import { ContextCap } from "./context-cap.ts";
 import { homeNotice } from "./home-check.ts";
-import { applyFrontRole, Front, preloadAll, prepareFront, type FrontHost } from "./front.ts";
+import {
+  applyFrontRole,
+  Front,
+  keepQueuedNotices,
+  preloadAll,
+  prepareFront,
+  type FrontHost,
+} from "./front.ts";
 import { JobsDoc, type JobControl, type JobEvent, type JobsState } from "./job-records.ts";
 import { formatJobs, rootIds } from "./jobs.ts";
 import { InboxItemsDoc, noteReplies, replyText, type InboxKind } from "./inbox.ts";
@@ -309,6 +316,10 @@ export class Monchu implements Client {
         const state = await tx.doc(RootsDoc);
         if (rootRecord(state, first.id) === undefined)
           state.roots.unshift({ id: first.id, label: "", named: false, createdAt: Date.now() });
+        await keepQueuedNotices(
+          tx,
+          state.roots.map((root) => root.id),
+        );
         for (const root of state.roots) await prepareFront(tx, root.id, loaded);
         return state.roots.map((root) => root.id);
       }, context);

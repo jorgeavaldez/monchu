@@ -4,6 +4,7 @@ import {
   fauxToolCall,
   getCurrentTools,
 } from "@earendil-works/pi-ai";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
@@ -14,9 +15,17 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { afterEach, describe, expect, it } from "vitest";
 import { Monchu } from "../src/core/backend.ts";
+import { NoticesKept } from "../src/core/front.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { contextUsage, presentation } from "../src/ui/state.ts";
-import { parseWorkerNotice, systemNoticeSummary, workerNotice } from "../src/api/notices.ts";
+import { WorkersDoc } from "../src/core/agents/workers.ts";
+import {
+  jobNoticeText,
+  noticeText,
+  parseWorkerNotice,
+  systemNoticeSummary,
+  workerNotice,
+} from "../src/api/notices.ts";
 import {
   cleanup,
   fauxRole,
@@ -976,6 +985,109 @@ export default () => {
       );
     } finally {
       await again.close();
+    }
+  });
+
+  it("after a restart a stop keeps the notices an older release queued and hands back what the user pasted", async () => {
+    const value = await setup();
+    let holding = true;
+    route(value.faux, async (request, options) => {
+      const text = textOf(lastMessage(request.messages));
+      const signal = options?.signal;
+      if (text === "hold front" && holding && signal !== undefined && !signal.aborted)
+        await once(signal, "abort");
+      return fauxAssistantMessage("done");
+    });
+    const { home, backend } = await openBackend(value);
+    const before = await front(backend);
+    await before.submit("hold front", randomUUID(), "followUp");
+    // As that release queued them: without a word on what a stop does.
+    const report = noticeText({ name: "w", status: "completed", text: "report" });
+    const job = jobNoticeText({ name: "j", header: "bg exited 0", text: "job" }, true);
+    const conversation = await before.conversation();
+    for (const [requestId, content] of [
+      ["worker-report:1", report],
+      ["job:j:1:end", job],
+    ] as const)
+      await conversation.submit(
+        { type: "input", content, requestId, whenBusy: "followUp" },
+        context,
+      );
+    await conversation.commit(async (tx) => {
+      (await tx.doc(NoticesKept)).done = false;
+    }, context);
+    const pasted = `${report}\nis it?`;
+    await before.submit(pasted, randomUUID(), "followUp");
+    await backend.close();
+    const again = await Monchu.open(home, value.faux.provider);
+    const root = await (await front(again)).viewState();
+    try {
+      await waitFor(() => presentation(root.value).busy);
+      holding = false;
+      expect(await (await front(again)).abort()).toEqual([pasted]);
+      const heard = () =>
+        root.value.entries.flatMap((entry) =>
+          (entry.model ?? []).filter((message) => message.role === "user").map(textOf),
+        );
+      await waitFor(() => heard().length === 3 && !presentation(root.value).busy);
+      expect(heard()).toEqual(["hold front", report, job]);
+      // Once upgraded, what a client queues to be handed back is, whatever it names its request.
+      holding = true;
+      await (await front(again)).submit("hold front", randomUUID(), "followUp");
+      await waitFor(() => presentation(root.value).busy);
+      await (await front(again)).submit("named", "client:1", "followUp");
+    } finally {
+      root.dispose();
+      await again.close();
+    }
+    const third = await Monchu.open(home, value.faux.provider);
+    try {
+      expect(await (await front(third)).abort()).toEqual(["named"]);
+    } finally {
+      await third.close();
+    }
+  });
+
+  it("a report an older release's stop had withdrawn still reaches the front", async () => {
+    const value = await setup();
+    const worked = Promise.withResolvers<void>();
+    route(value.faux, async (request, options) => {
+      const text = textOf(lastMessage(request.messages));
+      const signal = options?.signal;
+      if (text === "hold worker") await worked.promise;
+      if (text === "hold front" && signal !== undefined && !signal.aborted)
+        await once(signal, "abort");
+      return fauxAssistantMessage(`done ${text}`);
+    });
+    const { backend } = await openBackend(value);
+    const root = await (await front(backend)).viewState();
+    try {
+      await (await front(backend)).startWorker("w", "hold worker", "start:w");
+      const conversation = await (await front(backend)).conversation();
+      const crew = await conversation.commit(async (tx) => {
+        const { deliveries } = await tx.doc(WorkersDoc, conversation.id);
+        return deliveries.map(({ taskId }) => taskId);
+      }, context);
+      await conversation.submit({ type: "input", content: "hold front" }, context);
+      await waitFor(() => presentation(root.value).busy);
+      // As that release posted it: withdrawn by the stop, to be posted again under the next id.
+      const first = await conversation.submit(
+        {
+          type: "input",
+          content: "withdrawn",
+          requestId: `worker-report:${crew[0]}`,
+          whenBusy: "followUp",
+        },
+        context,
+      );
+      await conversation.abort(context);
+      expect(await first.status(context)).toMatchObject({ reason: "aborted" });
+      worked.resolve();
+      await waitFor(() => root.value.entries.some((entry) => workerNotice(entry)?.name === "w"));
+    } finally {
+      worked.resolve();
+      root.dispose();
+      await backend.close();
     }
   });
 

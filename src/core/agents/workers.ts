@@ -300,9 +300,9 @@ export async function stopWorker(
   await api.commit(async (tx) => {
     const { deliveries } = await tx.doc(WorkersDoc, parentId);
     const updates = await tx.doc(WorkerUpdatesDoc, worker.id);
-    const reports = deliveries.flatMap((item) =>
-      item.name === name ? [reportRequestId(item.taskId)] : [],
-    );
+    const reports: string[] = [];
+    for (const item of deliveries)
+      if (item.name === name) reports.push(await reportRequestId(tx, parentId, item.taskId));
     await withdrawQueued(tx, parentId, [...reports, ...updates.queued], false);
     updates.queued = [];
   }, context);
@@ -494,9 +494,17 @@ async function reportWhenBusy(tx: Tx, parentId: ConversationId): Promise<WhenBus
   return (await parentOf(tx, parentId)) === undefined ? "followUp" : "steer";
 }
 
-/** The request ID a delivery posts its worker's report under. */
-function reportRequestId(taskId: TaskId): string {
-  return `worker-report:${taskId}`;
+/**
+ * The request ID a delivery posts its worker's report under. A release before `onAbort: "keep"` posted a report a stop
+ * had withdrawn again under the next ID of `worker-report:12`, `worker-report:12:1`, and an upgrade can come between the
+ * two; the walk past withdrawn ones goes once every device is updated.
+ */
+async function reportRequestId(tx: Tx, parentId: ConversationId, taskId: TaskId): Promise<string> {
+  const first = `worker-report:${taskId}`;
+  for (let attempt = 0, id = first; ; id = `${first}:${++attempt}`) {
+    const posted = await tx.submissionByRequest(parentId, id);
+    if (posted?.reason !== "aborted" || posted.entry !== undefined) return id;
+  }
 }
 
 /** The key a delivery sleeps on until the input it waits for settles. */
@@ -774,9 +782,9 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
           const { result, whenBusy } = task.state.checkpoint;
           await pruneRecords(tx, parentId, task.id);
           const content = result === null ? "" : noticeText(result, whenBusy === "steer");
+          const requestId = await reportRequestId(tx, parentId, task.id);
           const relayed =
-            result === null ||
-            (await createRelay(tx, parentId, reportRequestId(task.id), content)) !== undefined;
+            result === null || (await createRelay(tx, parentId, requestId, content)) !== undefined;
           return relayed
             ? { status: "terminal", outcome: { status: "completed", result: null } }
             : { status: "running", checkpoint: { phase: "post", content } };
@@ -784,6 +792,11 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
       post: async (task, runtime, context) => {
         const front = await runtime.conversation(task.input.parentId, context);
         if (front === undefined) throw new Error("Root conversation is missing");
+        let requestId = "";
+        await runtime.commit(async (tx) => {
+          requestId = await reportRequestId(tx, front.id, task.id);
+          return undefined;
+        }, context);
         // Starts the front's turn when idle, or waits for its answer.
         await front.submit(
           {
@@ -791,7 +804,7 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
             content: task.state.checkpoint.content,
             whenBusy: "followUp",
             onAbort: "keep",
-            requestId: reportRequestId(task.id),
+            requestId,
           },
           context,
         );

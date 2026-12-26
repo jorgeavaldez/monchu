@@ -121,6 +121,33 @@ export async function prepareFront(
   await applyFrontRole(tx, id, extensions.config.front, extensions.preload);
 }
 
+/** Whether this store's queues went through `keepQueuedNotices`. */
+export const NoticesKept = defineDoc<{ done: boolean }>({
+  kind: "monchu.notices-kept",
+  version: 1,
+  scope: "session",
+  initial: () => ({ done: false }),
+  checkpointWhen: () => true,
+});
+
+/**
+ * Upgrade code, run once per store: an input queued by a release before `onAbort: "keep"` stays through a stop when it
+ * isn't the user's own. Its request id tells, never its text, which the user may have pasted: the user's clients send a
+ * bare UUID, everyone else names what sent it (`worker-report:12`). Delete it once every device is updated.
+ */
+export async function keepQueuedNotices(tx: Tx, roots: readonly ConversationId[]): Promise<void> {
+  const kept = await tx.doc(NoticesKept);
+  if (kept.done) return;
+  kept.done = true;
+  for (const id of roots)
+    for (const item of (await tx.doc(InboxDoc, id)).items)
+      if (
+        item.mode !== "write" &&
+        (await tx.submission(item.id))?.requestId?.includes(":") === true
+      )
+        item.onAbort = "keep";
+}
+
 /** Apply the configured front role from the next request, keeping the fields picked for this root only. */
 export async function applyFrontRole(
   tx: Tx,
