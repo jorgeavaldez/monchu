@@ -105,17 +105,22 @@ type Child = {
   kill(): void;
 };
 
-/** Kills a process and everything below it: its group, or its tree on Windows. */
-export function killTree(pid: number): void {
+/** Windows's `taskkill`, by its path, and what has it end processes with everything below them. */
+export const taskkill = (pids: readonly number[]) =>
+  [
+    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+    ["/F", "/T", ...pids.flatMap((pid) => ["/PID", String(pid)])],
+  ] as const;
+
+/** Kills a process and everything below it: its group, or its tree on Windows, after which `done` runs there. */
+function killTree(pid: number, done = () => {}): void {
   try {
-    if (process.platform === "win32")
-      // Detached: Windows ends a process's other children with it, and a dying core asks for this too.
-      spawn(
-        join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-        ["/F", "/T", "/PID", String(pid)],
-        { detached: true, stdio: "ignore", windowsHide: true },
-      ).on("error", () => {});
-    else process.kill(-pid, "SIGKILL");
+    if (process.platform === "win32") {
+      const [file, args] = taskkill([pid]);
+      spawn(file, args, { stdio: "ignore", windowsHide: true })
+        .once("error", done)
+        .once("exit", done);
+    } else process.kill(-pid, "SIGKILL");
   } catch {
     // Nothing left to kill.
   }
@@ -157,8 +162,9 @@ function spawnCore(
   const kill = () => {
     // It never ran.
     if (pid === undefined) return;
-    if (windows) child.kill();
-    else killTree(pid);
+    // On Windows its tree goes while it still holds it: ended first, it would take its shells along and leave what they
+    // started. Itself again after, should that fail.
+    killTree(pid, () => child.kill());
   };
   const exited = new Promise<Exit>((resolve) => {
     child.once("exit", (code, signal) => {

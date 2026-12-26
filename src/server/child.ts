@@ -5,14 +5,14 @@
  */
 import { ipcLink, type IpcPort, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import { subscribe } from "node:diagnostics_channel";
 import { Server } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
 import { LockHeld } from "../core/lock.ts";
 import { containPluginFault } from "../core/plugins.ts";
 import { openCoreHost, type CoreHost } from "./host.ts";
-import { CLOSE, killTree, LOCKED, READY, type Spawned } from "./process.ts";
+import { CLOSE, LOCKED, READY, taskkill, type Spawned } from "./process.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -34,33 +34,53 @@ function channel(): IpcPort {
 }
 
 /**
- * Tells the server of each process the core spawns, and of its end, so none outlives a core that dies (`Spawned`). One
- * spawned in the very turn that ends the core is ended here: the server hasn't heard of it.
+ * Tells the server of each process the core spawns, and of its end, so none outlives a core that dies (`Spawned`). A core
+ * that ends itself ends them first: one spawned in its last turn the server never heard of, and on Windows its shells
+ * would go with it and leave what they started.
  */
 function tellSpawned(): void {
   const tell = (message: Spawned) => {
     if (process.connected) process.send?.(message, undefined, undefined, () => {});
   };
-  const untold = new Set<ChildProcess>();
+  const running = new Set<ChildProcess>();
   subscribe("child_process", (message) => {
     if (typeof message !== "object" || message === null) return;
     const child: unknown = Reflect.get(message, "process");
     if (!(child instanceof ChildProcess)) return;
-    untold.add(child);
+    running.add(child);
     // Published before the process starts: it has its pid once `spawn()` returned.
     queueMicrotask(() => {
-      untold.delete(child);
       const { pid } = child;
-      if (pid === undefined) return;
+      if (pid === undefined) {
+        running.delete(child);
+        return;
+      }
       tell({ spawned: pid });
-      child.once("exit", () => tell({ ended: pid }));
+      child.once("exit", () => {
+        running.delete(child);
+        tell({ ended: pid });
+      });
     });
   });
   process.on("exit", () => {
-    // Listed first: on Windows, ending one spawns another.
-    const pids = [...untold].flatMap(({ pid }) => (pid === undefined ? [] : [pid]));
-    for (const pid of pids) killTree(pid);
+    const pids = [...running].flatMap(({ pid }) => (pid === undefined ? [] : [pid]));
+    if (pids.length > 0) killNow(pids);
   });
+}
+
+/** Kills processes and everything below them before it returns, for a process about to end. */
+function killNow(pids: readonly number[]): void {
+  if (process.platform === "win32") {
+    const [file, args] = taskkill(pids);
+    spawnSync(file, args, { stdio: "ignore", windowsHide: true, timeout: 5000 });
+    return;
+  }
+  for (const pid of pids)
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // It ended, or shares the core's group, which the server ends.
+    }
 }
 
 /** Run the core until it is told to close or its parent goes; resolves once it closed. */

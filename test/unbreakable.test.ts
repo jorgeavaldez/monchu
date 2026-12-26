@@ -65,6 +65,26 @@ function running(pid: number): boolean {
   }
 }
 
+/** Has the front run a shell command whose own child writes its pid to a file and stays; that pid, once it is there. */
+async function longCommand(home: string, client: RemoteClient): Promise<number> {
+  const pidFile = join(home, "command.pid");
+  const script = join(home, "command.mjs");
+  await writeFile(
+    script,
+    'import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], process.pid + "\\n");\nsetInterval(() => {}, 1000);\n',
+  );
+  // Two commands, so the shell stays and runs the first as its child.
+  const command = `'${process.execPath}' '${script}' '${pidFile}'; echo ended`;
+  await (
+    await front(client)
+  ).submit(`call bash ${JSON.stringify({ command })}`, "unbreakable:command", "followUp");
+  const written = () => readFile(pidFile, "utf8").catch(() => "");
+  await waitFor(async () => (await written()).endsWith("\n"), 30_000);
+  const pid = Number(await written());
+  expect(running(pid)).toBe(true);
+  return pid;
+}
+
 describe("a home that breaks the core", () => {
   // 75 is what a core that finds the home taken once exited with.
   it.each([3, 75])(
@@ -126,6 +146,7 @@ export default (monchu) => {
     try {
       const crashes = async () =>
         (await logText(home)).split("\n").filter((line) => line === "core crashed").length;
+      const command = await longCommand(home, monchu.client);
       // The first crash: the core comes back as it was, plugin and all.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
       await waitFor(async () => (await crashes()) === 1 && monchu.client.connected, 60_000);
@@ -133,7 +154,7 @@ export default (monchu) => {
       expect(monchu.client.commands().map((command) => command.name)).toContain("boom");
       const left = Number((await readFile(join(home, "left.txt"), "utf8")).trim());
       expect(left).toBeGreaterThan(1);
-      await waitFor(() => !running(left));
+      await waitFor(() => !running(left) && !running(command));
       // The second crash within minutes: the core comes back without home plugins.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
       await waitFor(async () => (await crashes()) === 2 && monchu.client.connected, 60_000);
@@ -166,27 +187,11 @@ export default (monchu) => {
     try {
       const lost = async () =>
         (await logText(home)).split("\n").filter((line) => line === "core crashed").length;
-      const command = join(home, "command.pid");
-      const script = join(home, "command.mjs");
-      await writeFile(
-        script,
-        'import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], process.pid + "\\n");\nsetInterval(() => {}, 1000);\n',
-      );
-      await (
-        await front(monchu.client)
-      ).submit(
-        `call bash ${JSON.stringify({ command: `'${process.execPath}' '${script}' '${command}'` })}`,
-        "unbreakable:sleep",
-        "followUp",
-      );
-      const written = () => readFile(command, "utf8").catch(() => "");
-      await waitFor(async () => (await written()).endsWith("\n"), 30_000);
-      const pid = Number(await written());
-      expect(running(pid)).toBe(true);
+      const command = await longCommand(home, monchu.client);
       // Nothing in the frozen core runs any more: only the server can end it, and the shell command it left behind.
       void (await front(monchu.client)).command("freeze", "").catch(() => "");
       await waitFor(async () => (await lost()) === 1 && monchu.client.connected, 120_000);
-      await waitFor(() => !running(pid));
+      await waitFor(() => !running(command));
       await answers(monchu.client, "back");
       void (await front(monchu.client)).command("freeze", "").catch(() => "");
       await waitFor(async () => (await lost()) === 2 && monchu.client.connected, 120_000);
