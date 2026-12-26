@@ -364,10 +364,18 @@ describe("wire", () => {
 
   it("answers a slow client's calls while its state waits, and catches it up once it reads", async () => {
     const core = await openCore();
-    // The client stops acknowledging what it got, as one behind a stalled tunnel does.
+    // The client's acknowledgements of what it got stall, as one's behind a stalled tunnel do, and go on, in order,
+    // with what it sends next once the tunnel is back.
     let stalled = false;
+    const held: Message[] = [];
     const { client, close } = await attach(core.host, person("a"), {
-      send: (message) => (stalled && message.kind === "ack" ? undefined : message),
+      send: (message) => {
+        if (stalled && message.kind === "ack") {
+          held.push(message);
+          return undefined;
+        }
+        return held.splice(0).concat(message);
+      },
     });
     try {
       const root = await front(client);

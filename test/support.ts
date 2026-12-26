@@ -1080,12 +1080,13 @@ export async function front(client: Client): Promise<RootClient> {
 
 /**
  * A link whose messages a test rewrites on their way out or in, as a client that breaks its contract would; a rewrite
- * returning `undefined` drops the message. Messages cross in Chord's binary codec, every host's default.
+ * returning `undefined` drops the message, and a sending one may return several, in order (messages it held back, then
+ * this one). Messages cross in Chord's binary codec, every host's default.
  */
 export function tamper(
   link: Link,
   rewrite: {
-    send?: (message: WireMessage) => WireMessage | undefined;
+    send?: (message: WireMessage) => WireMessage | readonly WireMessage[] | undefined;
     receive?: (message: WireMessage) => WireMessage | undefined;
   },
 ): Link {
@@ -1095,7 +1096,9 @@ export function tamper(
   return {
     send: (bytes) => {
       const sent = out(binaryCodec.decode(bytes));
-      if (sent !== undefined) link.send(binaryCodec.encode(sent));
+      const messages: readonly WireMessage[] =
+        sent === undefined ? [] : "kind" in sent ? [sent] : sent;
+      for (const message of messages) link.send(binaryCodec.encode(message));
     },
     onMessage: (listener) =>
       link.onMessage((bytes) => {
