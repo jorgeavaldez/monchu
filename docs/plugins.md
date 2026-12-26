@@ -84,9 +84,9 @@ Every tool a conversation declares is part of its cached prompt prefix, so expos
 | -------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `deferred` (default) | after `tool_search` loads the plugin's group, `plugin-<name>` | nothing until a conversation loads it; one re-cache then                             |
 | `direct`             | in every conversation, from the next request                  | one re-cache of every conversation when added, and again when its definition changes |
-| `codemode`           | never; codemode scripts find it with `searchTools()`          | none                                                                                 |
+| `codemode`           | never; codemode scripts find it with `api()`                  | none                                                                                 |
 
-A plugin's tools of one exposure form one group. Its `namespace`, from the first tool that has one, sets the group's line in the deferred-tools list (default: `package.json`'s `description`), a guide returned once when it loads (`instructions`: a text, or Monchu's own, a function that writes it then, such as a CLI's version-matched help), and with `preload` whether conversations on the Claude Code bridge load it from the start. Keep descriptions stable: each edit of a loaded or direct tool re-caches.
+A plugin's tools of one exposure form one group. Its `namespace`, from the first tool that has one, sets the group's line in the `codemode` section (default: `package.json`'s `description`), a guide returned once when it loads (`instructions`: a text, or Monchu's own, a function that writes it then, such as a CLI's version-matched help), and with `preload` whether conversations on the Claude Code bridge load it from the start. Keep descriptions stable: each edit of a loaded or direct tool re-caches.
 
 Tool names are global: a plugin whose tool or task name Monchu or an earlier plugin already uses is not loaded.
 

@@ -1,8 +1,6 @@
 /**
- * Monchu's Durable extensions, built from this copy of the code: `/reload` imports a fresh copy of this module and of
- * everything under `src/core/` it imports (`loader.ts`) and builds again (a failure there leaves the running build), and
- * the core installs the new build into Durable's registry. Running Durable phases keep the definitions they started
- * with.
+ * Monchu's Durable extensions, built at startup and again by each `/reload`, which the core installs into Durable's
+ * registry. Running Durable phases keep the definitions they started with, and a failed build the ones installed.
  */
 import { Goals } from "./agents/goals.ts";
 import { createMemory } from "./agents/memory.ts";
@@ -23,7 +21,7 @@ import { createSecrets } from "./secrets/tool.ts";
 import { createPluginSections, reservedTasks } from "./plugins.ts";
 import { createToolSearch, groupExtensionName } from "./tools/tool-search.ts";
 
-/** Build every extension from this copy of the code, reading config, skills and MCP listings anew. */
+/** Build every extension, reading config, skills, plugins and MCP listings anew. */
 export async function build(inputs: BuildInputs): Promise<Build> {
   const config = inputs.config();
   const loaded = await inputs.plugins.load(config);
@@ -104,7 +102,6 @@ export async function build(inputs: BuildInputs): Promise<Build> {
   return {
     extensions,
     root: [Goals, memory, Roots, Inbox],
-    groups: search.groups,
     preload: search.preload,
     claude: search.claude,
     settings: context.settings,

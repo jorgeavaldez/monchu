@@ -1,4 +1,3 @@
-import type { Host, PluginFacet } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   cleanupSessionResources,
@@ -25,7 +24,6 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type {
   Client,
   LoginEntry,
@@ -34,13 +32,13 @@ import type {
   ModelPick,
   RootSummary,
 } from "../api/client.ts";
-import type { Principal, Revocation } from "../api/contract.ts";
 import { shortId } from "../api/ids.ts";
 import { parseRelease, type Release } from "../api/release.ts";
 import { systemNoticeText } from "../api/notices.ts";
 import type { LogAttributes, LogQuery, LogRecord } from "../api/logs.ts";
 import type { McpServerReport } from "../api/reports.ts";
 import { Log } from "../telemetry/log.ts";
+import { takeLock } from "./lock.ts";
 import { findRoot, rootRecord, RootsDoc, type RootRecord } from "./agents/root-records.ts";
 import { currentRoot, summarize, SUMMARY_KINDS } from "./agents/roots.ts";
 import {
@@ -56,7 +54,7 @@ import { parentOf, WorkersDoc } from "./agents/workers.ts";
 import { harnessSettings } from "./context.ts";
 import { ContextCap } from "./context-cap.ts";
 import { homeNotice } from "./home-check.ts";
-import { applyFrontRole, Front, prepareFront, selectAll, type FrontHost } from "./front.ts";
+import { applyFrontRole, Front, preloadAll, prepareFront, type FrontHost } from "./front.ts";
 import { JobsDoc, type JobControl, type JobEvent, type JobsState } from "./job-records.ts";
 import { formatJobs, rootIds } from "./jobs.ts";
 import { InboxItemsDoc, noteReplies, replyText, type InboxKind } from "./inbox.ts";
@@ -64,7 +62,6 @@ import { Pusher, type PushSubscription } from "./push.ts";
 import { budgetNotice, HomeBudgetDoc, type BudgetLevel } from "./identity.ts";
 import { configuredRoles, defaultProviders, openModels } from "./models/index.ts";
 import type { McpSignInPrompt } from "./mcp/auth.ts";
-import { hostErrorText } from "./host-options.ts";
 import { steppedTimer } from "./timer.ts";
 import { createReloadControls, Extensions, RestartRequest } from "./reload.ts";
 import { newerEdge, planUpdate, VERSION, type UpdatePlan } from "./update.ts";
@@ -98,7 +95,8 @@ function builtPages(): Readonly<Record<string, string>> {
 
 export class Monchu implements Client {
   readonly home: string;
-  private readonly owner: DatabaseSync;
+  /** Lets go of the home, which this backend alone runs. */
+  private readonly unlock: () => Promise<void>;
   private readonly harness: Harness;
   private readonly models: Models;
   /** Each root's in-process client, by full id. */
@@ -110,10 +108,10 @@ export class Monchu implements Client {
   private rootsTimer: ReturnType<typeof setTimeout> | undefined;
   private rootsRun: Promise<void> | undefined;
   private rootsDirty = false;
-  /** What every root's front needs from this core, wherever its code was loaded: the wire's facet builds its own. */
-  readonly frontHost: FrontHost;
+  private readonly frontHost: FrontHost;
   private readonly reloadListeners = new Set<() => void>();
   private readonly restartListeners = new Set<() => void>();
+  private readonly closeListeners = new Set<() => Promise<void>>();
   private readonly releaseListeners = new Set<(release: Release) => void>();
   private releaseState: Release = {
     version: VERSION,
@@ -150,7 +148,7 @@ export class Monchu implements Client {
 
   private constructor(
     home: string,
-    owner: DatabaseSync,
+    unlock: () => Promise<void>,
     harness: Harness,
     models: Models,
     reports: Reports,
@@ -160,7 +158,7 @@ export class Monchu implements Client {
     vault: Vault,
   ) {
     this.home = home;
-    this.owner = owner;
+    this.unlock = unlock;
     this.harness = harness;
     this.models = models;
     this.reports = reports;
@@ -235,20 +233,11 @@ export class Monchu implements Client {
   ): Promise<Monchu> {
     home = resolve(home);
     await mkdir(home, { recursive: true, mode: 0o700 });
-    // A separate SQLite transaction holds a crash-released process lock without blocking Durable's writes.
-    const owner = new DatabaseSync(join(home, "owner.sqlite"));
+    const unlock = await takeLock(home, "core");
     let harness: Harness | undefined;
     let extensions: Extensions | undefined;
     const envs = new ExecutionEnvs();
     try {
-      try {
-        owner.exec("BEGIN EXCLUSIVE");
-      } catch (error) {
-        throw new Error(
-          `Cannot acquire Monchu ownership at ${home}; another runtime may be using it`,
-          { cause: error },
-        );
-      }
       const log = new Log(home);
       const reports = new Reports(log);
       // Each use is audited by name, never value.
@@ -293,10 +282,6 @@ export class Monchu implements Client {
           observeBudget: (levels) => observeBudget(levels),
           tellHome: (problems, from) => tellHome(problems, from),
           tellFront: (summary, text) => tellFront(summary, text),
-          onError: (error) =>
-            log.write("warn", "core.chord", "background failure", {
-              reason: hostErrorText(error),
-            }),
           vault,
           safe: options.safe ?? false,
         },
@@ -308,7 +293,7 @@ export class Monchu implements Client {
         {
           models,
           registry: extensions.registry,
-          settings: harnessSettings(extensions),
+          settings: harnessSettings(extensions, models),
           env: ({ cwd }) => envs.get(cwd ?? home, loaded.settings.shellPath),
           setTimer: steppedTimer,
           onReport: ({ error }) =>
@@ -327,7 +312,7 @@ export class Monchu implements Client {
         for (const root of state.roots) await prepareFront(tx, root.id, loaded);
         return state.roots.map((root) => root.id);
       }, context);
-      for (const id of roots) await selectAll(harness, id, loaded);
+      for (const id of roots) await preloadAll(harness, id, loaded.preload);
       // A scheduled job whose runner ended (a fault) would never run again: it gets a new runner. Never in the way of
       // opening.
       await harness
@@ -345,7 +330,7 @@ export class Monchu implements Client {
       phase("root");
       const backend = new Monchu(
         home,
-        owner,
+        unlock,
         harness,
         models,
         reports,
@@ -375,6 +360,13 @@ export class Monchu implements Client {
       );
       // Every definition is installed; pending work resumes whether or not a client is attached.
       harness.resume();
+      for (const id of roots)
+        void backend
+          .root(shortId(id))
+          .continueQueued()
+          .catch((error: unknown) =>
+            reports.report(error instanceof Error ? error.message : String(error)),
+          );
       // The first home check: what this start could not load reaches the front, not only the log.
       void loaded.homeCheck.check();
       for (const [summary, text] of early) backend.tellFront(summary, text);
@@ -386,7 +378,7 @@ export class Monchu implements Client {
         await extensions?.close();
         await envs.cleanup();
       } finally {
-        owner.close();
+        await unlock();
       }
       throw error;
     }
@@ -514,21 +506,9 @@ export class Monchu implements Client {
     return report;
   }
 
-  /** The core's Chord host, which loads the facets `/reload` swaps. */
-  get host(): Host<Principal, Revocation> {
-    return this.extensions.host;
-  }
-
-  /**
-   * Load the core host's facets, once: `base` as it is, and `modules` anew at every reload, whose new code `probe` checks
-   * serves before the reload keeps it.
-   */
-  loadFacets(
-    base: PluginFacet<Principal>,
-    modules: readonly URL[],
-    probe?: () => Promise<void>,
-  ): Promise<void> {
-    return this.extensions.loadFacets(base, modules, probe);
+  /** Runs `listener` when the backend starts to close, before its store does: what serves clients closes there. */
+  onClose(listener: () => Promise<void>): void {
+    this.closeListeners.add(listener);
   }
 
   /** Successful reload notifications; callers re-read the single settings owner. */
@@ -1041,7 +1021,8 @@ export class Monchu implements Client {
       })
       .then(async (modules) => {
         // The new build's groups: a server whose preload was just turned on reaches existing conversations now.
-        for (const id of await this.rootIds()) await selectAll(this.harness, id, this.extensions);
+        for (const id of await this.rootIds())
+          await preloadAll(this.harness, id, this.extensions.preload);
         for (const listener of this.reloadListeners) {
           try {
             listener();
@@ -1122,7 +1103,13 @@ export class Monchu implements Client {
     if (summary !== undefined) this.reports.report(`Home budget: ${summary}`);
     if (pending === undefined) return;
     await front.submit(
-      { type: "input", content: pending.text, requestId: pending.requestId, whenBusy: "followUp" },
+      {
+        type: "input",
+        content: pending.text,
+        requestId: pending.requestId,
+        whenBusy: "followUp",
+        onAbort: "keep",
+      },
       context,
     );
     await this.harness.commit(async (tx) => {
@@ -1194,6 +1181,7 @@ export class Monchu implements Client {
         content,
         requestId: requestId ?? `home-check:${Date.now()}:${++this.homeNotices}`,
         whenBusy: "followUp",
+        onAbort: "keep",
       },
       context,
     );
@@ -1340,8 +1328,9 @@ export class Monchu implements Client {
     clearTimeout(this.rootsTimer);
     this.rootListeners.clear();
     try {
-      // Clients' views and the build go first; a failed reload must not prevent storage from closing.
-      await this.extensions.closeHost();
+      // Clients' views and reloads go first; a failed reload must not prevent storage from closing.
+      await Promise.all([...this.closeListeners].map((listener) => listener()));
+      await this.extensions.stop();
       await this.reloading?.catch(() => {});
       // A home check notice in flight still reaches the store before it closes, as do reply records reading it.
       await this.homeWork;
@@ -1354,7 +1343,7 @@ export class Monchu implements Client {
       await this.envs.cleanup();
       cleanupSessionResources();
     } finally {
-      this.owner.close();
+      await this.unlock();
       this.log.write("info", "core.close", "closed", {
         ms: Math.round(performance.now() - started),
       });

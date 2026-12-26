@@ -1,11 +1,3 @@
-import {
-  createHost,
-  type Facet,
-  type Host,
-  type HostError,
-  type PluginFacet,
-} from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Models, type MutableModels } from "@earendil-works/pi-ai";
 import type { Skill } from "./skills/index.ts";
 import {
@@ -18,15 +10,9 @@ import {
   type Harness,
   type Registry,
 } from "@earendil-works/pi-durable";
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { CoreHost, type Principal, type Revocation } from "../api/contract.ts";
-import { HOST_OPTIONS } from "./host-options.ts";
+import { join } from "node:path";
 import type { Build, BuildInputs } from "./build.ts";
-import { freshImport } from "./loader.ts";
+import { build as buildExtensions } from "./extensions.ts";
 import { FffFinders } from "./tools/fff.ts";
 import type { ClaudeTools } from "./tools/tool-search.ts";
 import { HomeCheck } from "./home-check.ts";
@@ -76,62 +62,12 @@ export function installExtensions(registry: Registry, extensions: readonly Exten
   for (const extension of extensions) registry.install(extension);
 }
 
-const context = BACKGROUND_CONTEXT;
-
-/** The module whose `build` makes every extension, imported anew at each reload. */
-const EXTENSIONS = new URL(
-  `./extensions.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`,
-  import.meta.url,
-);
-
-/** What `extensions.ts` exports: a build of every extension from that copy of the code. */
-type BuildModule = { build(inputs: BuildInputs): Promise<Build> };
-
-function isBuildModule(value: unknown): value is BuildModule {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "build" in value &&
-    typeof value.build === "function"
-  );
-}
-
-function isFacet(value: unknown): value is Facet<Principal> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "setup" in value &&
-    typeof value.setup === "function"
-  );
-}
-
-/** A loaded copy of `extensions.ts`, or why it is not one. */
-function buildModule(module: unknown): BuildModule {
-  if (!isBuildModule(module)) throw new Error(`${EXTENSIONS.href} must export build()`);
-  return module;
-}
-
-/** A loaded copy of a facet module, named by its file: its default export. */
-function facetOf(url: URL, module: unknown): PluginFacet<Principal> {
-  const facet =
-    typeof module === "object" && module !== null && "default" in module
-      ? module.default
-      : undefined;
-  if (!isFacet(facet))
-    throw new TypeError(`${url.href}: default export must be a facet (defineFacet)`);
-  return { name: `monchu.${basename(fileURLToPath(url)).replace(/\.[^.]+$/, "")}`, facet };
-}
-
 /**
- * The core's Chord host and the extension registry of its last build. `/reload` builds every extension again from a
- * fresh copy of `extensions.ts` and what it imports from `src/core/`, and reloads the facets the host loaded (the wire's)
- * from fresh copies of theirs (`loader.ts`). The backend, this module and what it imports need /restart. Config is
- * re-read on each reload.
+ * The extension registry of the last build. `/reload` reads the config, skills, plugins and MCP listings again, builds
+ * every extension from them and installs the build; Monchu's own code changes with `/restart`.
  */
 export class Extensions {
   readonly registry: Registry;
-  /** The core's host: it serves the facets `loadFacets` loads, which `/reload` swaps. */
-  readonly host: Host<Principal, Revocation>;
   private readonly models: Models;
   private readonly home: string;
   private readonly finders: FffFinders;
@@ -139,18 +75,6 @@ export class Extensions {
   private readonly plugins: Plugins;
   private readonly report: (warning: string) => void;
   private readonly inputs: BuildInputs;
-  /**
-   * The host's base facet, which never reloads, the facet modules `/reload` imports anew, the facets loaded from them
-   * last, and the check that a reload's new code serves.
-   */
-  private facets:
-    | {
-        base: PluginFacet<Principal>;
-        modules: readonly URL[];
-        loaded: readonly PluginFacet<Principal>[];
-        probe: () => Promise<void>;
-      }
-    | undefined;
   /** The home's last check; see `home-check.ts`. */
   readonly homeCheck: HomeCheck;
   private current: Build;
@@ -161,7 +85,6 @@ export class Extensions {
   /** The config a running reload read, which its build applies. */
   private pending: MonchuConfig | undefined;
   private readonly stopping = new AbortController();
-  private hostClosed: Promise<void> | undefined;
   private reloading: Promise<readonly string[]> | undefined;
   private saving: Promise<unknown> | undefined;
 
@@ -174,14 +97,12 @@ export class Extensions {
     clients: McpClients,
     plugins: Plugins,
     registry: Registry,
-    host: Host<Principal, Revocation>,
     inputs: BuildInputs,
     homeCheck: HomeCheck,
   ) {
     this.homeCheck = homeCheck;
     this.plugins = plugins;
     this.registry = registry;
-    this.host = host;
     this.inputs = inputs;
     this.clients = clients;
     this.models = models;
@@ -192,8 +113,7 @@ export class Extensions {
   }
 
   /**
-   * Open the core's host and build and install every extension. `report` receives configuration warnings now and after
-   * each reload; `onError` the host's background failures.
+   * Build and install every extension. `report` receives configuration warnings now and after each reload.
    */
   static async load(
     models: MutableModels,
@@ -202,7 +122,6 @@ export class Extensions {
     report: (warning: string) => void,
     options: {
       observeBudget?: (levels: BudgetLevel[]) => void;
-      onError?: (error: HostError) => void;
       /** The home's secrets; by default `<home>/secrets`, with values in the store a plugin keeps. */
       vault?: Vault;
       /** The home check's problems for the front (none: they are gone), and the agent that left them. */
@@ -243,12 +162,6 @@ export class Extensions {
       safe: options.safe ?? false,
     });
     const registry = createRegistry();
-    const host = createHost<Principal, Revocation>({
-      ...HOST_OPTIONS,
-      address: CoreHost(),
-      principal: { kind: "core" },
-      onError: options.onError ?? (() => {}),
-    });
     const homeCheck = new HomeCheck({
       home,
       models,
@@ -279,13 +192,11 @@ export class Extensions {
     };
     let build: Build;
     try {
-      const [module] = await freshImport([EXTENSIONS]);
-      build = await buildModule(module).build(inputs);
+      build = await buildExtensions(inputs);
       installExtensions(registry, build.extensions);
       // The first build runs: its plugins' providers join the home's models.
       plugins.settle(build.plugins);
     } catch (error) {
-      await host.close(context);
       plugins.close();
       await finders.close();
       await clients.close();
@@ -300,7 +211,6 @@ export class Extensions {
       clients,
       plugins,
       registry,
-      host,
       inputs,
       homeCheck,
     );
@@ -312,24 +222,6 @@ export class Extensions {
   /** Give plugins' `ctx.ui` the home's store, once it is open. */
   bind(harness: Harness): void {
     this.plugins.bind(harness);
-  }
-
-  /**
-   * Load the host's facets, once: `base` as it is, and fresh copies of the facet modules `modules` (file URLs), which
-   * every later reload imports anew. A facet that fails to load fails it.
-   */
-  async loadFacets(
-    base: PluginFacet<Principal>,
-    modules: readonly URL[],
-    probe: () => Promise<void> = async () => {},
-  ): Promise<void> {
-    if (this.facets !== undefined) throw new Error("The core's facets are loaded already");
-    const imported = await freshImport(modules);
-    const loaded = modules.map((url, index) => facetOf(url, imported[index]));
-    const report = await this.host.load([base, ...loaded], context);
-    const failed = report.failed[0];
-    if (failed !== undefined) throw failedFacet(failed.plugin, failed.error);
-    this.facets = { base, modules, loaded, probe };
   }
 
   /** Run `work` once no reload or home check runs, and hold them off until it ends. */
@@ -442,7 +334,7 @@ export class Extensions {
     return this.current.skills;
   }
 
-  /** Group extension names that conversations on the Claude Code bridge load from the start. */
+  /** The deferred tools conversations on the Claude Code bridge load from the start. */
   get preload(): readonly string[] {
     return this.current.preload;
   }
@@ -455,11 +347,6 @@ export class Extensions {
   /** Left out of the host default selection and added to the root; workers inherit them, since Durable copies the root's agent into each conversation it owns. */
   get root(): readonly Extension[] {
     return this.current.root;
-  }
-
-  /** Home plugins' extensions, which every conversation selects by appending them. */
-  get attached(): readonly Extension[] {
-    return this.current.plugins.attached;
   }
 
   /** Monchu's own slash commands, then the plugins' as of the last build. */
@@ -483,16 +370,10 @@ export class Extensions {
     return this.current.plugins.status;
   }
 
-  /** Deferred tool groups, loaded per conversation by `tool_search` or preloading. */
-  get groups(): readonly Extension[] {
-    return this.current.groups;
-  }
-
-  /** Every installed extension except the ones added to each conversation: the root's, groups and home plugins. */
+  /** Every installed extension except the ones added to each root. */
   defaults(): readonly Extension[] {
     const names = new Set(this.current.extensions.map((extension) => extension.name));
-    for (const extension of [...this.current.root, ...this.current.groups, ...this.attached])
-      names.delete(extension.name);
+    for (const extension of this.current.root) names.delete(extension.name);
     names.add("monchu.reload");
     return this.registry
       .snapshot()
@@ -501,14 +382,13 @@ export class Extensions {
   }
 
   /**
-   * Concurrent requests share one reload, which resolves to the facets it swapped. A failed build, import, validation or
-   * prepare leaves the running code, installed definitions and settings unchanged.
+   * Concurrent requests share one reload, which resolves to what it reloaded. A failed build leaves the installed
+   * definitions and settings unchanged.
    */
   reload(applyConfig?: (config: MonchuConfig) => Promise<void>): Promise<readonly string[]> {
     this.reloading ??= this.exclusive(async () => {
       await this.saving?.catch(() => {});
       if (this.stopping.signal.aborted) throw new Error("Monchu is closing");
-      await buildForReload();
       // A bad role keeps the one running, with a warning, as startup falls back to the defaults.
       const roles = await configuredRoles(this.models, await loadConfig(this.home), this.config);
       const config = roles.config;
@@ -520,27 +400,7 @@ export class Extensions {
         throw new Error("Claude Code host settings changed; use /restart to apply them");
       this.pending = config;
       try {
-        const facets = this.facets;
-        const [module, ...wire] = await freshImport([EXTENSIONS, ...(facets?.modules ?? [])]);
-        const build = await buildModule(module).build(this.inputs);
-        if (facets !== undefined) {
-          const loaded = facets.modules.map((url, index) => facetOf(url, wire[index]));
-          const reloaded = await this.host.reload([facets.base, ...loaded], context);
-          const failed = reloaded.failed[0];
-          // A facet whose new code failed keeps its old code: so does everything else.
-          if (failed !== undefined) throw failedFacet(failed.plugin, failed.error);
-          // New code that sets up but can't serve (its objects fail as they open) goes back to the old code.
-          try {
-            await facets.probe();
-          } catch (error) {
-            await this.host.reload([facets.base, ...facets.loaded], context);
-            throw new Error(
-              `The reloaded code fails to serve, so the old code runs again: ${error instanceof Error ? error.message : String(error)}`,
-              { cause: error },
-            );
-          }
-          this.facets = { ...facets, loaded };
-        }
+        const build = await buildExtensions(this.inputs);
         this.publish(build);
       } finally {
         this.pending = undefined;
@@ -550,12 +410,7 @@ export class Extensions {
       await applyConfig?.(config);
       this.warned = [...roles.warnings, ...this.current.warnings];
       for (const warning of this.warned) this.report(warning);
-      return [
-        "extensions",
-        ...(this.facets?.modules ?? []).map((url) =>
-          basename(fileURLToPath(url)).replace(/\.[^.]+$/, ""),
-        ),
-      ];
+      return ["config", "skills", "plugins", "mcp"];
     }).finally(() => {
       this.reloading = undefined;
     });
@@ -580,19 +435,15 @@ export class Extensions {
     return mcpSetEnabled(this.home, name, enabled);
   }
 
-  /** Stop reloading and close the core's host, before the store closes: what clients opened goes first. */
-  closeHost(): Promise<void> {
-    this.hostClosed ??= (async () => {
-      this.stopping.abort(new Error("Monchu is closing"));
-      await this.settled();
-      await this.host.close(context);
-    })();
-    return this.hostClosed;
+  /** Stop reloading, before the store closes. */
+  async stop(): Promise<void> {
+    this.stopping.abort(new Error("Monchu is closing"));
+    await this.settled();
   }
 
-  /** Close the host, then release search indexes and MCP servers after Durable stops its calls. */
+  /** Release search indexes and MCP servers, after Durable stopped its calls. */
   async close(): Promise<void> {
-    await this.closeHost();
+    await this.stop();
     this.plugins.close();
     await this.finders.close();
     await this.clients.close();
@@ -604,60 +455,6 @@ export class Extensions {
       await Promise.allSettled([this.reloading, this.saving]);
     await this.turn;
   }
-}
-
-/** A facet that failed to load or reload, as the error that says so. */
-function failedFacet(plugin: string, error: unknown): Error {
-  return new Error(`${plugin}: ${error instanceof Error ? error.message : String(error)}`, {
-    cause: error,
-  });
-}
-
-/** Whether any source is newer than the build; every build rewrites `dist/main.js`. */
-async function buildIsStale(): Promise<boolean> {
-  const built = await stat(new URL("../main.js", import.meta.url)).catch(() => undefined);
-  if (built === undefined) return true;
-  const src = fileURLToPath(new URL("../../src/", import.meta.url));
-  for (const entry of await readdir(src, { recursive: true, withFileTypes: true }))
-    if (entry.isFile() && (await stat(join(entry.parentPath, entry.name))).mtimeMs > built.mtimeMs)
-      return true;
-  return false;
-}
-
-/**
- * A checkout's compiled mode (including one `npm link`ed as the global command) needs fresh JS, so reload builds it
- * when a source is newer; a build made beforehand, such as one the phone runs by hand, is reused. Source mode uses
- * Node's native type stripping, and an installed package ships no sources, so reload re-reads its fixed build.
- */
-async function buildForReload(): Promise<void> {
-  if (import.meta.url.endsWith(".ts")) return;
-  if (!existsSync(fileURLToPath(new URL("../../tsconfig.build.json", import.meta.url)))) return;
-  if (!(await buildIsStale())) return;
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../../node_modules/typescript/bin/tsc", import.meta.url)),
-        "-p",
-        "tsconfig.build.json",
-      ],
-      {
-        cwd: fileURLToPath(new URL("../../", import.meta.url)),
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-    let output = "";
-    child.stdout.on("data", (data: Buffer) => {
-      output = (output + data.toString()).slice(-8000);
-    });
-    child.stderr.on("data", (data: Buffer) => {
-      output = (output + data.toString()).slice(-8000);
-    });
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`Reload build failed (${code}):\n${output}`)),
-    );
-  });
 }
 
 /** One per home, so every root's front sees it; requesting a restart never executes one. */
@@ -691,7 +488,7 @@ export function createReloadControls(
       defineTool({
         name: "reload_extensions",
         description:
-          "Reload Monchu config, extensions and home/bundled skills in process. Model roles and run settings apply to subsequent requests; running calls finish on old code. Home files are read on every request. Host code changes require request_restart and the user's /restart.",
+          "Reload Monchu's config, home plugins, skills and MCP tools in process. Model roles and run settings apply to subsequent requests; running calls finish on old code. Home files are read on every request. Changes to Monchu's own code require request_restart and the user's /restart.",
         parameters: Type.Object({}),
         replay: "unsafe",
         execute: async () => {

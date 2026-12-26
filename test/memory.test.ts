@@ -206,7 +206,7 @@ describe("memory", () => {
       await (await root.submit({ type: "input", content: "script" }, context)).wait(context);
       const [result] = await toolResults(root);
       expect(textOf(result)).toMatch(
-        /Changed\. user usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}\\nChanged\. memory usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}/,
+        /Changed\. user usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}\nChanged\. memory usage: 10\/4000 characters\. Committed and pushed as [0-9a-f]{8}/,
       );
       const git = (...argv: string[]) =>
         execFileSync("git", ["--git-dir", remote, ...argv], { encoding: "utf8" });

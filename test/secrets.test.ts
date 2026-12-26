@@ -289,6 +289,26 @@ describe("secrets in tools", () => {
     expect(await storeBytes(value.directory)).not.toContain(secret);
   });
 
+  it("gives a script a command's whole output, also when it ends like a secret starts", async () => {
+    const value = await setup();
+    await value.vault.set({ name: "TOKEN", kind: "value", value: "abcdef-secret" });
+    value.registry.install(createSecrets(value.vault));
+    const outputs = script(value, [
+      fauxToolCall("codemode", {
+        code: `const tail = await tools.bash({ command: "printf 'ends in abc'" });
+const token = await tools.bash({ command: "printf \\"$TOKEN\\"" });
+return [tail.output, token.output];`,
+      }),
+    ]);
+    const { harness, root } = await open(value);
+    try {
+      await (await root.submit({ type: "input", content: "script" }, context)).wait(context);
+      expect(outputs[0]).toContain('["ends in abc","[secret TOKEN]"]');
+    } finally {
+      await harness.close(context);
+    }
+  });
+
   it("imports a value from a file or one line of a .env, never showing it", async () => {
     const value = await setup();
     value.registry.install(createSecrets(value.vault));

@@ -3,9 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { parseRelease } from "../api/release.ts";
+import { runs } from "./lock.ts";
 
 const HELP = `Usage: monchu update [edge | <version>]
 
@@ -25,22 +25,6 @@ function packageJson(root: string): { version?: unknown; homepage?: unknown } {
 
 /** The installed package's version, such as `1.0.0-edge.42.g1a2b3c4` for an edge build. Read once, at startup. */
 export const VERSION = String(packageJson(PACKAGE).version);
-
-/** Whether a Monchu holds the home's ownership lock, without creating the lock file. */
-function running(home: string): boolean {
-  const path = join(home, "owner.sqlite");
-  if (!existsSync(path)) return false;
-  const owner = new DatabaseSync(path);
-  try {
-    owner.exec("BEGIN EXCLUSIVE");
-    owner.exec("ROLLBACK");
-    return false;
-  } catch {
-    return true;
-  } finally {
-    owner.close();
-  }
-}
 
 /** The GitHub repository the package's homepage names, so a fork updates from itself. */
 function repository(root: string): string {
@@ -307,7 +291,7 @@ export async function runUpdate(args: readonly string[], io: UpdateIo): Promise<
     return 2;
   }
   // npm would replace files under the running process, and its later imports would mix two versions.
-  if (running(io.home)) {
+  if (await runs(io.home)) {
     io.error(`Monchu is running on ${io.home}. Type /update in it, or quit it (/quit) first.`);
     return 1;
   }

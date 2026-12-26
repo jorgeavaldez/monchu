@@ -61,7 +61,7 @@ export const PLUGIN_API_VERSION = 3;
  *   can call it any time.
  * - `direct`: offered to the model in every conversation. Adding one, or changing its definition, re-caches every
  *   conversation once; use it only for tools most turns need.
- * - `codemode`: only codemode scripts call it, found with `searchTools()`; never declared to the model.
+ * - `codemode`: only codemode scripts call it, found with `api()`; never declared to the model.
  */
 export type ToolExposure = "deferred" | "direct" | "codemode";
 

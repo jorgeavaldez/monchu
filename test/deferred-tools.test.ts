@@ -17,8 +17,9 @@ import { loadMcpConfig } from "../src/core/mcp/config.ts";
 import { createMcpTools } from "../src/core/mcp/tools.ts";
 import { runMcpCommand } from "../src/core/mcp/cli.ts";
 import { mcpReports } from "../src/core/mcp/manage.ts";
+import { McpOAuth } from "../src/core/mcp/auth.ts";
 import { McpClients } from "../src/core/mcp/index.ts";
-import { createToolSearch, preloadGroups, type ToolGroup } from "../src/core/tools/tool-search.ts";
+import { createToolSearch, preloadTools, type ToolGroup } from "../src/core/tools/tool-search.ts";
 import { startWorker, workerConversationId } from "../src/core/agents/workers.ts";
 import {
   cleanup,
@@ -83,20 +84,11 @@ async function starts(marker: string): Promise<number> {
   return (await readFile(marker, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
 }
 
-/** Install tool search over `groups` with the groups left out of the default selection, as Monchu does. */
+/** Install tool search over `groups`, as Monchu does. */
 function install(value: Setup, groups: readonly ToolGroup[], more: readonly Extension[] = []) {
   const search = createToolSearch(groups);
   for (const extension of [...more, search.extension, ...search.groups])
     value.registry.install(extension);
-  const hidden = new Set(search.groups.map((group) => group.name));
-  return {
-    get extensions() {
-      return value.registry
-        .snapshot()
-        .installed()
-        .filter((extension) => !hidden.has(extension.name));
-    },
-  };
 }
 
 /** Tool names each request declared, in request order. */
@@ -133,7 +125,7 @@ describe("deferred tools", () => {
       expect(mcp.warnings).toEqual([]);
       expect(mcp.extension.tools?.map((tool) => tool.name)).toEqual(["mcp__fix__echo"]);
       expect(mcp.groups.map((group) => [group.name, group.tools.map((tool) => tool.name)])).toEqual(
-        [["mcp-fix", ["mcp__fix__crawl_site"]]],
+        [["mcp__fix", ["mcp__fix__crawl_site"]]],
       );
       expect(await starts(marker)).toBe(1);
 
@@ -158,8 +150,8 @@ describe("deferred tools", () => {
           );
         return fauxAssistantMessage("ok");
       });
-      const settings = install(value, mcp.groups, [mcp.extension]);
-      const { harness, root } = await open(value, settings);
+      install(value, mcp.groups, [mcp.extension]);
+      const { harness, root } = await open(value);
       try {
         await (await root.submit({ type: "input", content: "echo" }, context)).wait(context);
         expect(requests[0]).toContain("mcp__fix__echo");
@@ -207,7 +199,7 @@ describe("deferred tools", () => {
     const requests: string[][] = [];
     const sections: string[][] = [];
     const record = declared(requests);
-    const settings = install(value, [
+    install(value, [
       {
         name: "notes",
         summary: "save and find notes",
@@ -224,7 +216,7 @@ describe("deferred tools", () => {
     ]);
     route(value.faux, (request) => {
       record(request.messages);
-      sections.push(sectionTexts(request.messages, "deferred_tools"));
+      sections.push(sectionTexts(request.messages, "codemode"));
       const last = lastMessage(request.messages);
       if (last?.role === "user" && textOf(last) === "load")
         return fauxAssistantMessage([fauxToolCall("tool_search", { query: "notes" })], {
@@ -232,14 +224,14 @@ describe("deferred tools", () => {
         });
       return fauxAssistantMessage("ok");
     });
-    const { harness, root } = await open(value, settings);
+    const { harness, root } = await open(value);
     try {
       await (await root.submit({ type: "input", content: "load" }, context)).wait(context);
       expect(requests.at(-1)).toContain("save_note");
       // One section in the first system message: loading a group never rewrites the prompt.
       for (const texts of sections) {
         expect(texts).toHaveLength(1);
-        expect(texts[0]).toContain("- notes: save and find notes");
+        expect(texts[0]).toContain("notes: save and find notes");
         expect(texts[0]).not.toContain("save_note");
       }
       const [loaded] = await toolResults(root);
@@ -273,7 +265,7 @@ describe("deferred tools", () => {
         parameters: Type.Object({}),
         execute: async () => ({ output: [{ type: "text", text: name }] }),
       });
-    const settings = install(value, [
+    install(value, [
       {
         name: "pages",
         summary: "a workspace of pages",
@@ -294,7 +286,7 @@ describe("deferred tools", () => {
             stopReason: "toolUse",
           });
     });
-    const { harness, root } = await open(value, settings);
+    const { harness, root } = await open(value);
     const offered = async () => (await root.agent(context)).tools.map((each) => each.name);
     try {
       await (await root.submit({ type: "input", content: "0" }, context)).wait(context);
@@ -314,7 +306,7 @@ describe("deferred tools", () => {
 
   it("lets codemode find and call a deferred tool without loading it", async () => {
     const value = await setup();
-    const settings = install(value, [
+    install(value, [
       {
         name: "weather",
         summary: "forecasts",
@@ -340,21 +332,20 @@ describe("deferred tools", () => {
           [
             fauxToolCall("codemode", {
               code: `const [found] = await searchTools("weather forecast city");
-text(found.name);
-text(found.description.includes("city: string") ? "typed" : found.description);
-text(await tools[found.name]({ city: "Testville" }));`,
+const typed = found.description.includes("city: string");
+return [found.name, typed, await tools[found.name]({ city: "Testville" })];`,
             }),
           ],
           { stopReason: "toolUse" },
         );
       return fauxAssistantMessage("ok");
     });
-    const { harness, root } = await open(value, settings);
+    const { harness, root } = await open(value);
     try {
       await (await root.submit({ type: "input", content: "script" }, context)).wait(context);
       const [result] = await toolResults(root);
       expect(result?.isError).toBe(false);
-      expect(textOf(result)).toBe("weather_forecast\ntyped\nsunny in Testville");
+      expect(textOf(result)).toContain('["weather_forecast",true,"sunny in Testville"]');
       for (const names of requests) expect(names).not.toContain("weather_forecast");
     } finally {
       await harness.close(context);
@@ -402,6 +393,11 @@ text(await tools[found.name]({ city: "Testville" }));`,
         expect((await stat(join(value.directory, "mcp-auth.json"))).mode & 0o777).toBe(0o600);
       expect(await run("login", "notes")).toBe(0);
       expect(out.at(-1)).toBe('Already signed in to MCP server "notes" (1 tools).');
+      // The token stays the server's: the name pointed at another URL never sends it there.
+      const oauth = new McpOAuth(value.directory);
+      const tokenFor = (url: string) => oauth.provider("notes", url, () => ({})).token();
+      expect(await tokenFor(server.url)).toEqual(expect.any(String));
+      expect(await tokenFor("https://elsewhere.test/mcp")).toBeUndefined();
       // A new process uses the stored token without signing in again.
       const clients = new McpClients(value.directory, process.env, () => {});
       try {
@@ -409,7 +405,7 @@ text(await tools[found.name]({ city: "Testville" }));`,
         expect(after.warnings).toEqual([]);
         expect(
           after.groups.map((group) => [group.name, group.tools.map((tool) => tool.name)]),
-        ).toEqual([["mcp-notes", ["mcp__notes__find_page"]]]);
+        ).toEqual([["mcp__notes", ["mcp__notes__find_page"]]]);
         const config = (await loadMcpConfig(value.directory)).servers.notes;
         if (config === undefined) throw new Error("notes missing");
         expect(
@@ -544,8 +540,8 @@ text(await tools[found.name]({ city: "Testville" }));`,
           group.codemode,
           group.tools.map((tool) => tool.name),
         ]),
-      ).toEqual([["mcp-fix", true, ["mcp__fix__echo"]]]);
-      const settings = install(value, mcp.groups);
+      ).toEqual([["mcp__fix", true, ["mcp__fix__echo"]]]);
+      install(value, mcp.groups);
       route(value.faux, (request) => {
         const last = lastMessage(request.messages);
         const text = last?.role === "user" ? textOf(last) : "";
@@ -564,20 +560,41 @@ text(await tools[found.name]({ city: "Testville" }));`,
           );
         return fauxAssistantMessage("ok");
       });
-      const { harness, root } = await open(value, settings);
+      const { harness, root } = await open(value);
       try {
         for (const content of ["search", "script"])
           await (await root.submit({ type: "input", content }, context)).wait(context);
         const [search, scripted] = await toolResults(root);
         // With no deferred group there is nothing for tool_search to load, so it is not offered.
         expect(textOf(search)).toContain("Tool tool_search is not available");
-        expect(textOf(scripted)).toBe('echo:{"text":"hey"}');
+        expect(textOf(scripted)).toContain('\n\necho:{"text":"hey"}');
         expect((await root.agent(context)).tools.map((tool) => tool.name)).not.toContain(
           "mcp__fix__echo",
         );
       } finally {
         await harness.close(context);
       }
+    } finally {
+      await clients.close();
+    }
+  });
+
+  it("leaves out a server whose name would clash with another's, and loads the rest", async () => {
+    const value = await setup();
+    const { script, marker } = await fixtureServer(value.directory);
+    const server = { command: process.execPath, args: [script, marker] };
+    await writeFile(
+      join(value.directory, "mcp.json"),
+      JSON.stringify({ mcpServers: { "a-b": server, a_b: server } }),
+    );
+    const clients = new McpClients(value.directory, process.env, () => {});
+    try {
+      const mcp = await createMcpTools((await loadMcpConfig(value.directory)).servers, clients);
+      expect(mcp.groups.map((group) => group.name)).toEqual(["mcp__a_b"]);
+      expect(mcp.warnings).toEqual([
+        "MCP server a_b is off: its name clashes with a-b; rename one",
+      ]);
+      install(value, mcp.groups);
     } finally {
       await clients.close();
     }
@@ -615,14 +632,14 @@ text(await tools[found.name]({ city: "Testville" }));`,
       { name: "small", summary: "small", tools: [tool("small_tool")], preload: true },
       { name: "big", summary: "big", tools: [tool("big_tool")] },
     ]);
-    expect(search.preload).toEqual(["monchu.group.small", "monchu.group.big"]);
+    expect(search.preload).toEqual(["small_tool", "big_tool"]);
     expect([...search.claude.deferred]).toEqual(["big_tool"]);
     expect([...search.claude.hidden]).toEqual(["tool_search"]);
-    const settings = install(value, [
+    install(value, [
       { name: "small", summary: "small", tools: [tool("small_tool")], preload: true },
       { name: "big", summary: "big", tools: [tool("big_tool")] },
     ]);
-    const { harness, root } = await open(value, settings);
+    const { harness, root } = await open(value);
     try {
       const claude = await harness.createConversation(
         {
@@ -633,7 +650,7 @@ text(await tools[found.name]({ city: "Testville" }));`,
       );
       for (const conversation of [root, claude])
         await conversation.commit(
-          (tx) => preloadGroups(tx, conversation.id, search.preload),
+          (tx) => preloadTools(tx, conversation.id, search.preload),
           context,
         );
       const names = async (conversation: typeof root) =>
@@ -678,7 +695,7 @@ text(await tools[found.name]({ city: "Testville" }));`,
         });
         const browser = loaded.groups.filter((group) => group.name === "browser");
         expect(browser.map((group) => [group.name, group.preload])).toEqual([["browser", true]]);
-        const settings = install(value, browser);
+        install(value, browser);
         route(value.faux, (request) => {
           const last = lastMessage(request.messages);
           if (last?.role === "user" && textOf(last).includes("BROWSE"))
@@ -692,7 +709,7 @@ text(await tools[found.name]({ city: "Testville" }));`,
             );
           return fauxAssistantMessage("done");
         });
-        const { harness, root } = await open(value, settings);
+        const { harness, root } = await open(value);
         try {
           await (await root.submit({ type: "input", content: "BROWSE" }, context)).wait(context);
           await root.commit(

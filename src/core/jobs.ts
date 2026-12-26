@@ -405,6 +405,7 @@ const NotifyFront = defineTask<
           type: "input",
           content: task.input.text,
           whenBusy: "followUp",
+          onAbort: "keep",
           requestId: task.input.requestId,
         },
         context,

@@ -1,7 +1,4 @@
-/**
- * What every Monchu host is made with, the core's and the server's alike: the same principal keys and revocations on
- * each. Its own module, so the server, which only relays to the core, never loads the core's code.
- */
+/** What every Monchu host is made with, the core's and the server's alike: the same principal keys and revocations. */
 import type { HostError } from "@earendil-works/chord";
 import { nodeCompression } from "@earendil-works/chord/compression";
 import { principalKey, revokedBy } from "../api/contract.ts";
@@ -14,11 +11,6 @@ export const HOST_OPTIONS = {
   revokedBy,
   compression: nodeCompression,
   callWindow: MAX_CALLS,
-  /**
-   * A reload restarts clients' objects: their calls running then (a `/mcp` that connects every server) finish on the old
-   * code for up to this long, Chord's most, before they are cut.
-   */
-  reloadDrainTimeout: 30_000,
 };
 
 /** A host's background failure as one line for the log: its kind, what it was about, and why. */

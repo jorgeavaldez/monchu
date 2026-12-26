@@ -13,6 +13,7 @@ import {
   reopenWorker,
   startWorker,
   WorkersDoc,
+  stopWorker,
 } from "../src/core/agents/workers.ts";
 import { noticeText, parseWorkerNotice, workerNotice } from "../src/api/notices.ts";
 import {
@@ -186,7 +187,7 @@ describe("background workers", () => {
     await harness.close(context);
   }, 60_000);
 
-  it("keeps reportable answers beyond the recent window while the parent is busy", async () => {
+  it("queues every report, beyond the recent window too, while the parent is busy", async () => {
     const value = await setup();
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -211,29 +212,13 @@ describe("background workers", () => {
           context,
         );
       const taskId = await deliveryTaskId(harness, root.id, -1);
-      await waitFor(async () => {
-        const task = await harness.getTask(taskId, context);
-        return (
-          task?.state.status === "running" &&
-          task.state.checkpoint !== null &&
-          typeof task.state.checkpoint === "object" &&
-          !Array.isArray(task.state.checkpoint) &&
-          task.state.checkpoint.phase === "report"
-        );
-      });
+      await harness.waitForTask(taskId, context);
     }
-    const pending = await harness.snapshot(WorkersDoc, root.id, context);
-    expect(pending?.deliveries).toHaveLength(205);
-    expect(pending?.workers[0]?.reported).toHaveLength(205);
+    expect(await queued(harness, root)).toHaveLength(205);
     expect(await reports(root)).toHaveLength(0);
     release();
     await front.wait(context);
-    for (const delivery of pending?.deliveries ?? [])
-      await harness.waitForTask(delivery.taskId, context);
     await root.waitForIdle(context);
-    const completed = await harness.snapshot(WorkersDoc, root.id, context);
-    expect(completed?.deliveries).toHaveLength(200);
-    expect(completed?.workers[0]?.reported).toHaveLength(200);
     expect(await reports(root)).toHaveLength(205);
     expect(value.reports).toEqual([]);
     await harness.close(context);
@@ -764,7 +749,7 @@ describe("background workers", () => {
     await harness.close(context);
   });
 
-  it("re-posts a report that /abort withdrew from the front's queue", async () => {
+  it("keeps a queued report through /abort, and answers it once", async () => {
     const value = await setup();
     let holding = true;
     route(value.faux, async (request, options) => {
@@ -789,21 +774,12 @@ describe("background workers", () => {
     );
     holding = false;
     await root.abort(context);
+    expect(await queued(harness, root)).toHaveLength(1);
+    await root.submit({ type: "continue" }, context);
     await settle(harness, root);
 
-    // The aborted run leaves no answer; the withdrawn report is posted again and answered once.
+    // The aborted run leaves no answer; the report starts the next one.
     expect(await transcript(root)).toEqual(["user", "worker:w", "answer"]);
-    const taskId = await deliveryTaskId(harness, root.id, 0);
-    const [withdrawn, reposted] = await root.commit(
-      (tx) =>
-        Promise.all([
-          tx.submissionByRequest(root.id, `worker-report:${taskId}`),
-          tx.submissionByRequest(root.id, `worker-report:${taskId}:1`),
-        ]),
-      context,
-    );
-    expect(withdrawn).toMatchObject({ status: "unanswered", reason: "aborted" });
-    expect(reposted).toMatchObject({ status: "done" });
     expect(value.reports).toEqual([]);
     await harness.close(context);
   });
@@ -1012,16 +988,14 @@ describe("background workers", () => {
     });
     const { harness, root } = await open(value);
     await root.submit({ type: "input", content: "hold front" }, context);
-    const workerId = await root.commit(
+    await root.commit(
       (tx) =>
         startWorker(tx, root.id, "w", "update then finish", value.directory, "stop:0", fauxRole),
       context,
     );
     await waitFor(async () => (await queued(harness, root)).length === 2);
-    await (await conversationOf(harness, workerId)).abort(context, { background: true });
+    await stopWorker(harness, root.id, "w", context);
     expect(await queued(harness, root)).toEqual([]);
-    const taskId = await deliveryTaskId(harness, root.id, 0);
-    expect((await harness.waitForTask(taskId, context)).state.outcome.status).toBe("aborted");
 
     release();
     await settle(harness, root);

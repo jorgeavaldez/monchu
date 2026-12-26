@@ -1,13 +1,17 @@
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
+  defineExtension,
+  defineTool,
   LiveDoc,
   type Conversation,
   type Harness,
 } from "@earendil-works/pi-durable";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { autoCompactCommand, ContextCap } from "../src/core/context-cap.ts";
-import { createContext } from "../src/core/context.ts";
+import { resolveSettings } from "../src/core/config.ts";
+import { createContext, harnessSettings } from "../src/core/context.ts";
 import { cleanup, context, lastMessage, open, route, setup, textOf, waitFor } from "./support.ts";
 
 afterEach(cleanup);
@@ -95,6 +99,74 @@ describe("context cap", () => {
       expect(messages.some((item) => textOf(item) === "ask 1")).toBe(!compacts);
       stop();
       expect(reports).toEqual([]);
+      expect(value.reports).toEqual([]);
+      await harness.close(context);
+    },
+  );
+
+  it.each([
+    [[], true],
+    [["off"], false],
+    [["off here"], false],
+  ])(
+    "after /autocompact %j, a long run that passes the cap compacts between its steps and goes on: %s",
+    async (toggles, compacts) => {
+      // The cap is 40% of 200000 tokens. Each step adds about 25000, so the run passes it and stays under the window.
+      const value = await setup({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
+      const settings = resolveSettings({ compaction: { maxContextPercent: 40 } });
+      value.registry.install(createContext(value.directory, {}).extension);
+      value.registry.install(
+        defineExtension({
+          name: "test.big",
+          tools: [
+            defineTool({
+              name: "big",
+              description: "Big",
+              parameters: Type.Object({}),
+              outputLimits: { maxBytes: 1_000_000, maxLines: 10 },
+              execute: async () => ({ output: [{ type: "text", text: "y".repeat(100_000) }] }),
+            }),
+          ],
+        }),
+      );
+      let steps = 0;
+      const sizes: number[] = [];
+      route(value.faux, (request) => {
+        if (textOf(lastMessage(request.messages)).startsWith("<conversation>"))
+          return fauxAssistantMessage([fauxText("the summary")]);
+        sizes.push(JSON.stringify(request.messages).length / 4);
+        return ++steps <= 6
+          ? fauxAssistantMessage([fauxToolCall("big", {})], { stopReason: "toolUse" })
+          : fauxAssistantMessage([fauxText("finished")]);
+      });
+      const { harness, root } = await open(
+        value,
+        harnessSettings(
+          { settings, defaults: () => value.registry.snapshot().installed() },
+          value.models,
+        ),
+      );
+      const command = autoCompactCommand(
+        () => true,
+        () => "",
+      );
+      for (const toggle of toggles)
+        await command.handler(toggle, {
+          root: root.id,
+          conversationId: root.id,
+          caller: "person",
+          ui: { notify: () => {}, setStatus: () => {} },
+          commit: (work) => harness.commit(work, context),
+        });
+      const settled = await (
+        await root.submit({ type: "input", content: "go" }, context)
+      ).wait(context);
+      // One run, never cut: it took every step and answered.
+      expect(settled.status).toBe("done");
+      expect(steps).toBe(7);
+      const { head } = await root.context(context);
+      expect(head?.kind).toBe(compacts ? "pi.compaction" : undefined);
+      expect(Math.max(...sizes) < 120_000).toBe(compacts);
       expect(value.reports).toEqual([]);
       await harness.close(context);
     },

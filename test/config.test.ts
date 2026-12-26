@@ -33,10 +33,10 @@ async function home(config?: unknown): Promise<string> {
 
 describe("config", () => {
   it("resolves defaults and explicit zero/false overrides into independent snapshots", async () => {
-    await setup();
+    const { models } = await setup();
     try {
       const current = { settings: resolveSettings({}), defaults: () => [] };
-      const policy = harnessSettings(current);
+      const policy = harnessSettings(current, models);
       expect(policy.stream).toEqual({
         cacheRetention: "long",
         timeoutMs: 300000,
@@ -48,7 +48,7 @@ describe("config", () => {
         baseDelayMs: 2000,
         maxAgentDelayMs: 60000,
       });
-      expect(policy.compaction).toEqual({
+      expect(policy.compaction).toMatchObject({
         enabled: true,
         reserveTokens: 16384,
         keepRecentTokens: 20000,
@@ -334,8 +334,8 @@ describe("config", () => {
   it("caps context by window size and finds each model's cache window, by default and as configured", async () => {
     const defaults = resolveSettings((await loadConfig(await home({}))).settings);
     expect(
-      [1_000_000, 500_000, 272_000, 200_000].map((window) => contextCapPercent(defaults, window)),
-    ).toEqual([40, 38, 70, 70]);
+      [1_000_000, 272_000, 200_000].map((window) => contextCapPercent(defaults, window)),
+    ).toEqual([40, 70, 70]);
     expect(cacheWindowMs(defaults, { provider: "claude-code", modelId: "claude-opus-5-5" })).toBe(
       3_600_000,
     );

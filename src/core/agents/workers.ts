@@ -16,21 +16,23 @@ import {
   LiveDoc,
   ProviderDoc,
   ResetEntry,
+  SubmissionSettled,
   UserEntry,
   type ConversationId,
   type EntryId,
   type Harness,
+  type SettledSubmissionRecord,
   type SubmissionId,
   type TaskId,
+  type TaskRuntime,
   type ToolExecutionApi,
   type Tx,
 } from "@earendil-works/pi-durable";
 import { noticeText, systemNoticeText, type WhenBusy } from "../../api/notices.ts";
 import { thinkingLevels, type ModelRole, type WorkerProfile } from "../config.ts";
 import { isWorker, JobsDoc, targetsOf, type Job, type JobWorker } from "../job-records.ts";
-import { preloadGroups, unloadGroups } from "../tools/tool-search.ts";
+import { preloadTools } from "../tools/tool-search.ts";
 import { resolveDirectory } from "../workdir.ts";
-import { sleep } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { Type } from "typebox";
@@ -176,7 +178,7 @@ async function pendingDelivery(
       (typeof checkpoint === "object" &&
         checkpoint !== null &&
         !Array.isArray(checkpoint) &&
-        checkpoint.phase === "report");
+        (checkpoint.phase === "report" || checkpoint.phase === "post"));
     if (reporting || !answered) return true;
   }
   return false;
@@ -294,6 +296,16 @@ export async function stopWorker(
   await unhook();
   await worker.abort(context, { background: true });
   await unhook();
+  // What it posted that its parent has not read yet goes too.
+  await api.commit(async (tx) => {
+    const { deliveries } = await tx.doc(WorkersDoc, parentId);
+    const updates = await tx.doc(WorkerUpdatesDoc, worker.id);
+    const reports = deliveries.flatMap((item) =>
+      item.name === name ? [reportRequestId(item.taskId)] : [],
+    );
+    await withdrawQueued(tx, parentId, [...reports, ...updates.queued], false);
+    updates.queued = [];
+  }, context);
   // Generation signals end at each tool boundary; release parked provider resources for the stopped subtree too.
   await releaseProviders(api, worker.id, context);
   const kills = killed.size === 0 ? "" : ` Killed its bg jobs ${[...killed].join(", ")}.`;
@@ -471,7 +483,7 @@ type WorkerResult = {
 /** Front inputs that are not the user's own words: worker and root notices, routing-helper follow-ups and system notices. */
 const NOT_THE_USER = /^\[(Worker |Background worker |Root [k-z]+ |Routing advice|System notice)/;
 
-/** The settlement reason of an input the user deleted from a queue; a deleted report is dropped, not posted again. */
+/** The settlement reason of an input the user deleted from a queue. */
 export const DELETED_FROM_QUEUE = "deleted";
 
 /**
@@ -482,10 +494,13 @@ async function reportWhenBusy(tx: Tx, parentId: ConversationId): Promise<WhenBus
   return (await parentOf(tx, parentId)) === undefined ? "followUp" : "steer";
 }
 
-/** A report is posted again after stopping the front withdraws it; each post has its own request ID. */
-function reportRequestId(taskId: TaskId, attempt: number): string {
-  return attempt === 0 ? `worker-report:${taskId}` : `worker-report:${taskId}:${attempt}`;
+/** The request ID a delivery posts its worker's report under. */
+function reportRequestId(taskId: TaskId): string {
+  return `worker-report:${taskId}`;
 }
+
+/** The key a delivery sleeps on until the input it waits for settles. */
+const ANSWERED = "answered";
 
 const Anchor = defineTask<null, { phase: "finish" }, null>({
   name: "monchu.worker-anchor",
@@ -511,8 +526,8 @@ type DeliveryInput = {
   /** The parent hears the worker's answer only when it starts with `NEEDS USER` (`needsUser`); failures always. */
   quiet?: true;
   /**
-   * The request ID of an input the worker's own sub-worker already sent it (`relayAnswer`): the delivery waits on that
-   * input instead of sending `message`, and stays silent if it is withdrawn before the worker reads it.
+   * The request ID of an input the worker's own sub-worker sends it (`createRelay`), which tells this delivery when it
+   * settles, and stays silent if the input is withdrawn before the worker reads it.
    */
   awaits?: string;
 };
@@ -615,16 +630,90 @@ function pastCap(
 const HAND_OFF =
   "hand its next ask to a fresh worker with start_worker and a handoff: intent, state, goal, vault note, workspace and artifacts";
 
+type DeliveryRun = { readonly input: DeliveryInput };
+
+type DeliveryState =
+  | { phase: "deliver" }
+  | { phase: "answered" }
+  | { phase: "report"; result: WorkerResult | null; whenBusy: WhenBusy }
+  | { phase: "post"; content: string };
+
 /**
- * Delivery of one message to a worker; with `cacheWindow`, a worker idle past it starts the message fresh, and with
- * `contextCap`, a report from a worker past its cap says so.
+ * Delivery of one message to a worker, and of its answer to the parent. It sleeps while the worker works, until the
+ * message settles, so a restart or a crash meanwhile costs it nothing. With `cacheWindow`, a worker idle past it starts
+ * the message fresh, and with `contextCap`, a report from a worker past its cap says so.
  */
 function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent) {
-  return defineTask<
-    DeliveryInput,
-    { phase: "deliver" } | { phase: "report"; result: WorkerResult | null; whenBusy: WhenBusy },
-    null
-  >({
+  /** What the parent hears of the settled input. */
+  const conclude = async (
+    task: DeliveryRun,
+    runtime: TaskRuntime<DeliveryInput, DeliveryState, null, object>,
+    settled: SettledSubmissionRecord,
+    context: Context,
+  ): Promise<void> => {
+    await runtime.commit(async (tx) => {
+      let result: WorkerResult | null = null;
+      const base = {
+        name: task.input.name,
+        conversationId: runtime.conversationId,
+        requestId: task.input.requestId,
+        submissionId: settled.id,
+      };
+      // A sub-worker's notice withdrawn unread (a newer update, a stopped sub-worker) asked the worker nothing.
+      const withdrawn = task.input.awaits !== undefined && settled.entry === undefined;
+      if (settled.status === "unanswered" && !withdrawn) {
+        // Messages queued into one run all go unanswered when it fails: report that failure once, with its error.
+        const state = await tx.doc(WorkersDoc, task.input.parentId);
+        const record = state.workers.find((item) => item.conversationId === runtime.conversationId);
+        if (record === undefined) throw new Error("Worker record is missing");
+        const error = await latestError(tx, runtime.conversationId);
+        if (error === undefined) result = { ...base, status: "failed", text: settled.reason };
+        else if (!record.reported.includes(error.id)) {
+          record.reported.push(error.id);
+          result = { ...base, status: "failed", text: `${settled.reason}: ${error.message}` };
+        }
+      } else if (settled.type === "input" && settled.status === "done") {
+        const entry = await tx.entry(AssistantEntry, settled.answer);
+        const text = (entry?.model ?? [])
+          .flatMap((message) => (message.role === "assistant" ? message.content : []))
+          .flatMap((part) => (part.type === "text" ? [part.text] : []))
+          .join("\n");
+        const state = await tx.doc(WorkersDoc, task.input.parentId);
+        const record = state.workers.find((item) => item.conversationId === runtime.conversationId);
+        if (record === undefined) throw new Error("Worker record is missing");
+        // Inputs that joined one run share its answer, so the first delivery that reports it claims it. A quiet one that
+        // stays quiet claims nothing: an ask answered in the same run still reports it.
+        if (!record.reported.includes(settled.answer)) {
+          if (entry === undefined) throw new Error("Worker answer is missing");
+          if (text.trim() !== "" && (task.input.quiet !== true || needsUser(text))) {
+            record.reported.push(settled.answer);
+            const past =
+              contextCap === undefined
+                ? undefined
+                : pastCap(
+                    task.input.name,
+                    await contextLoad(tx, runtime.models, runtime.conversationId, contextCap),
+                  );
+            result = {
+              ...base,
+              status: "completed",
+              answerId: settled.answer,
+              text: past === undefined ? text : `${text}\n\n[${past}: ${HAND_OFF}.]`,
+            };
+          }
+        }
+      }
+      return {
+        status: "running",
+        checkpoint: {
+          phase: "report",
+          result,
+          whenBusy: await reportWhenBusy(tx, task.input.parentId),
+        },
+      };
+    }, context);
+  };
+  return defineTask<DeliveryInput, DeliveryState, null>({
     name: "monchu.worker-delivery",
     version: 1,
     initial: () => ({ phase: "deliver" }),
@@ -632,7 +721,8 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
       deliver: async (task, runtime, context) => {
         const worker = await runtime.conversation(runtime.conversationId, context);
         if (worker === undefined) throw new Error("Worker conversation is missing");
-        if (cacheWindow !== undefined)
+        const requestId = awaitedRequest(task.id, task.input.awaits);
+        if (cacheWindow !== undefined && task.input.awaits === undefined)
           await runtime.commit(async (tx) => {
             const handoff = await expiredHandoff(
               tx,
@@ -649,144 +739,71 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
               });
             return undefined;
           }, context);
-        // An awaited input is already admitted, so submitting its request ID again returns it.
+        // One the sub-worker posted already is the same submission.
         const submission = await worker.submit(
           {
             type: "input",
             content: task.input.message,
             whenBusy: task.input.whenBusy,
-            requestId: awaitedRequest(task.id, task.input.awaits),
+            requestId,
+            notify: { taskId: task.id, key: ANSWERED },
           },
           context,
         );
-        const settled = await submission.wait(context);
-        await runtime.commit(async (tx) => {
-          let result: WorkerResult | null = null;
-          const base = {
-            name: task.input.name,
-            conversationId: runtime.conversationId,
-            requestId: task.input.requestId,
-            submissionId: submission.id,
-          };
-          // A sub-worker's notice withdrawn unread (a newer update, a stopped sub-worker) asked the worker nothing.
-          const withdrawn = task.input.awaits !== undefined && settled.entry === undefined;
-          if (settled.status === "unanswered" && !withdrawn) {
-            // Messages queued into one run all go unanswered when it fails: report that failure once, with its error.
-            const state = await tx.doc(WorkersDoc, task.input.parentId);
-            const record = state.workers.find(
-              (item) => item.conversationId === runtime.conversationId,
-            );
-            if (record === undefined) throw new Error("Worker record is missing");
-            const error = await latestError(tx, runtime.conversationId);
-            if (error === undefined) result = { ...base, status: "failed", text: settled.reason };
-            else if (!record.reported.includes(error.id)) {
-              record.reported.push(error.id);
-              result = { ...base, status: "failed", text: `${settled.reason}: ${error.message}` };
-            }
-          } else if (settled.type === "input" && settled.status === "done") {
-            const entry = await tx.entry(AssistantEntry, settled.answer);
-            const text = (entry?.model ?? [])
-              .flatMap((message) => (message.role === "assistant" ? message.content : []))
-              .flatMap((part) => (part.type === "text" ? [part.text] : []))
-              .join("\n");
-            const state = await tx.doc(WorkersDoc, task.input.parentId);
-            const record = state.workers.find(
-              (item) => item.conversationId === runtime.conversationId,
-            );
-            if (record === undefined) throw new Error("Worker record is missing");
-            // Inputs that joined one run share its answer, so the first delivery that reports it claims it. A quiet one that
-            // stays quiet claims nothing: an ask answered in the same run still reports it.
-            if (!record.reported.includes(settled.answer)) {
-              if (entry === undefined) throw new Error("Worker answer is missing");
-              if (text.trim() !== "" && (task.input.quiet !== true || needsUser(text))) {
-                record.reported.push(settled.answer);
-                const past =
-                  contextCap === undefined
-                    ? undefined
-                    : pastCap(
-                        task.input.name,
-                        await contextLoad(tx, runtime.models, runtime.conversationId, contextCap),
-                      );
-                result = {
-                  ...base,
-                  status: "completed",
-                  answerId: settled.answer,
-                  text: past === undefined ? text : `${text}\n\n[${past}: ${HAND_OFF}.]`,
-                };
-              }
-            }
-          }
-          return {
-            status: "running",
-            checkpoint: {
-              phase: "report",
-              result,
-              whenBusy: await reportWhenBusy(tx, task.input.parentId),
-            },
-          };
-        }, context);
+        // An input from a release before deliveries slept tells no one: wait for it here, as that release did.
+        if ((await submission.status(context)).notify?.taskId !== task.id)
+          return conclude(task, runtime, await submission.wait(context), context);
+        await runtime.commit(
+          () => ({
+            status: "sleeping",
+            signals: [SubmissionSettled.key(ANSWERED)],
+            checkpoint: { phase: "answered" },
+          }),
+          context,
+        );
       },
-      report: async (task, runtime, context) => {
-        const { parentId } = task.input;
-        const { result, whenBusy } = task.state.checkpoint;
-        let placed: { requestId: string; content: string } | undefined;
-        if (result !== null) {
-          const parent = await runtime.conversation(parentId, context);
-          if (parent === undefined) throw new Error("Worker parent conversation is missing");
-          // The report starts the parent's turn when idle, or joins it as `reportWhenBusy` says. Stopping the parent withdraws
-          // queued input, so a withdrawn report is posted again; recovery replays this request ID chain without duplicates.
-          for (let attempt = 0; ; attempt++) {
-            const content = noticeText(result, whenBusy === "steer");
-            const requestId = reportRequestId(task.id, attempt);
-            const submission = await parent.submit(
-              { type: "input", content, whenBusy, requestId },
-              context,
-            );
-            // Finish once the parent's transcript holds the report, not after its answer: the worker is idle meanwhile.
-            let record = await submission.status(context);
-            while (record.status === "queued") {
-              await sleep(250, context);
-              const idle = (await runtime.snapshot(LiveDoc, parentId, context))?.run === undefined;
-              record = await submission.status(context);
-              // An aborted run ends without placing input queued during its abort; withdraw it and post again.
-              if (idle && record.status === "queued") await submission.abort(context);
-            }
-            if (record.entry !== undefined) {
-              placed = { requestId, content };
-              break;
-            }
-            if (record.reason === DELETED_FROM_QUEUE) break;
-            // Only a withdrawn input settles without an entry.
-            if (record.reason !== "aborted")
-              throw new Error(`Worker report was not placed: ${record.reason}`);
-            // Post again after the aborted run ends, so the report starts a turn instead of queueing behind it.
-            await parent.waitForIdle(context);
-          }
-        }
-        await runtime.commit(async (tx) => {
+      answered: async (task, runtime, context) => {
+        const signal = await runtime.readSignal(SubmissionSettled, ANSWERED, context);
+        if (signal?.kind !== "value") throw new Error("Worker delivery woke without its answer");
+        await conclude(task, runtime, signal.value, context);
+      },
+      // A worker parent gets the report through its relay, which posts it and hears its answer.
+      report: (task, runtime, context) =>
+        runtime.commit(async (tx) => {
+          const { parentId } = task.input;
+          const { result, whenBusy } = task.state.checkpoint;
           await pruneRecords(tx, parentId, task.id);
-          if (placed !== undefined)
-            await relayAnswer(tx, parentId, placed.requestId, placed.content);
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }, context);
+          const content = result === null ? "" : noticeText(result, whenBusy === "steer");
+          const relayed =
+            result === null ||
+            (await createRelay(tx, parentId, reportRequestId(task.id), content)) !== undefined;
+          return relayed
+            ? { status: "terminal", outcome: { status: "completed", result: null } }
+            : { status: "running", checkpoint: { phase: "post", content } };
+        }, context),
+      post: async (task, runtime, context) => {
+        const front = await runtime.conversation(task.input.parentId, context);
+        if (front === undefined) throw new Error("Root conversation is missing");
+        // Starts the front's turn when idle, or waits for its answer.
+        await front.submit(
+          {
+            type: "input",
+            content: task.state.checkpoint.content,
+            whenBusy: "followUp",
+            onAbort: "keep",
+            requestId: reportRequestId(task.id),
+          },
+          context,
+        );
+        await runtime.commit(
+          () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
+          context,
+        );
       },
     },
     abort: (task, runtime, context) =>
       runtime.commit(async (tx) => {
-        const { parentId } = task.input;
-        await pruneRecords(tx, parentId, task.id);
-        // Stopping a worker also withdraws what it posted that the parent has not placed yet.
-        const reports: string[] = [];
-        for (let attempt = 0; ; attempt++) {
-          const requestId = reportRequestId(task.id, attempt);
-          if ((await tx.submissionByRequest(parentId, requestId)) === undefined) break;
-          reports.push(requestId);
-        }
-        const updates = await tx.doc(WorkerUpdatesDoc, runtime.conversationId);
-        await withdrawQueued(tx, parentId, [...reports, ...updates.queued], false);
-        // The stop's abort mark came first: a registered update not admitted yet never will be, as admission commits
-        // reject once its tool call is marked.
-        updates.queued = [];
+        await pruneRecords(tx, task.input.parentId, task.id);
         return { status: "terminal", outcome: { status: "aborted" } };
       }, context),
   });
@@ -796,22 +813,24 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
 const Delivery = deliveryTask();
 
 /**
- * Watch the worker's answer to its helper's notice (`requestId`) for failures or explicit escalation. The notice wakes
- * the worker, not its parent: ordinary answers stay local. The worker chooses to relay results with `post_update`.
- * A direct ask answered in the same run still reports normally. A front has no parent to tell.
+ * Post a helper's notice to its worker as `requestId`, and watch the worker's answer for failures or explicit escalation. The notice wakes the worker, not its parent: ordinary answers stay local. The worker chooses to relay
+ * results with `post_update`. A direct ask answered in the same run still reports normally. `undefined` for a front,
+ * which has no parent to tell.
  */
-async function relayAnswer(
+async function createRelay(
   tx: Tx,
   workerId: ConversationId,
   requestId: string,
   message: string,
-): Promise<void> {
+): Promise<TaskId | undefined> {
   const parentId = await parentOf(tx, workerId);
-  if (parentId === undefined) return;
+  if (parentId === undefined) return undefined;
   const state = await tx.doc(WorkersDoc, parentId);
   const worker = state.workers.find((item) => item.conversationId === workerId);
   const relayId = `relay:${requestId}`;
-  if (worker === undefined || state.deliveries.some((item) => item.requestId === relayId)) return;
+  const existing = state.deliveries.find((item) => item.requestId === relayId);
+  if (existing !== undefined) return existing.taskId;
+  if (worker === undefined) return undefined;
   await pruneRecords(tx, parentId);
   const input: DeliveryInput = {
     parentId,
@@ -829,6 +848,7 @@ async function relayAnswer(
   });
   // Not counted in `started`: the parent did not route anything.
   state.deliveries.push({ requestId: relayId, name: worker.name, taskId, awaits: requestId });
+  return taskId;
 }
 
 export async function startWorker(
@@ -856,15 +876,15 @@ export async function startWorker(
     background: true,
   });
   const worker = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
-  // The copied agent carries the parent's loaded tool groups; a worker loads what its own domain needs.
-  await unloadGroups(tx, worker.id);
   await configure(tx, worker.id, {
+    // The copied agent carries the deferred tools its parent loaded; a worker loads what its own domain needs.
+    modelTools: null,
     model: { provider: role.provider, modelId: role.modelId },
     thinkingLevel: role.thinkingLevel,
     cwd,
     instructions: `You are Monchu's background worker ${name}, a standing worker that owns a domain for the user. Your brief names the domain and the first ask; later asks in that domain will reach you too, so keep your context across them. Own each outcome end to end: decide the approach, and let the scope follow the outcome the user wants rather than the brief's wording. The front relies on your judgment: when the brief is ambiguous or seems to prescribe, read the user's own words with user_messages, and say so when the ask should go elsewhere or be split. Your final answer to each ask is reported to Monchu automatically: say what you did, what you checked and how, what failed or is left, and anything worth remembering about the user or the work; Monchu decides what to save. On a helper-only wake your final answer stays local: choose post_update to relay a result, meaningful progress or a blocker to your parent. Use post_update for progress worth hearing before you finish, never for no-news status. If a decision belongs to the user, stop and say so in your answer. Follow the device rules for the machine you run on.`,
   });
-  await preloadGroups(tx, worker.id, preload);
+  await preloadTools(tx, worker.id, preload);
   state.workers.push({
     name,
     conversationId: worker.id,
@@ -1353,14 +1373,28 @@ export function createWorkerTools(
             },
             whenBusy === "steer",
           );
-          await parent.submit({ type: "input", content, whenBusy, requestId }, context);
+          const relay = await api.commit(
+            (tx) => createRelay(tx, parentId, requestId, content),
+            context,
+          );
+          await parent.submit(
+            {
+              type: "input",
+              content,
+              whenBusy,
+              requestId,
+              // Stopping a front withdraws only what its user queued; stopping a worker, its helpers' notices too.
+              ...(relay === undefined
+                ? { onAbort: "keep" as const }
+                : { notify: { taskId: relay, key: ANSWERED } }),
+            },
+            context,
+          );
           // Keep only the newest queued update; one already placed is part of the parent's transcript and stays.
           await api.commit(async (tx) => {
             const state = await tx.doc(WorkerUpdatesDoc, api.conversationId);
             state.queued = await withdrawQueued(tx, parentId, state.queued, true);
           }, context);
-          // Its own commit: a commit reads no table after its first table write.
-          await api.commit((tx) => relayAnswer(tx, parentId, requestId, content), context);
           return { output: [{ type: "text", text: "Update posted." }] };
         },
       }),

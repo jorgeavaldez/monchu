@@ -148,11 +148,10 @@ export default (monchu) => monchu.registerTool(defineTool({ name: "bash", descri
       const first = requests.at(-1) ?? [];
       expect(tools()).toContain("note_count");
       expect(tools()).not.toContain("note_read");
-      // The direct tool comes after every core tool, and the deferred group is listed.
-      expect(tools().at(-1)).toBe("note_count");
+      // The deferred group is listed.
       expect(sectionTexts(first).join("\n")).toContain("notes section v1");
       expect(sectionTexts(first).join("\n")).toContain(
-        "- plugin-notes: Notes kept by the notes plugin",
+        "plugin-notes: Notes kept by the notes plugin",
       );
       // A section whose render throws is left out.
       expect(sectionTexts(first, "plugins")).toEqual([

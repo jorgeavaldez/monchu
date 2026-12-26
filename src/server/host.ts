@@ -17,23 +17,21 @@ import {
   type Watchable,
   type WebSocketLike,
 } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   CoreHost,
   CoreLink,
-  Root,
   Server,
-  Session,
   ServerHost,
   type Principal,
   type Revocation,
   type ServerStatus,
 } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
-import { HOST_OPTIONS, hostErrorText } from "../core/host-options.ts";
 import type { UpdatePlan } from "../core/update.ts";
 import type { Log } from "../telemetry/log.ts";
-import { coreFacet } from "./core.ts";
+import { HOST_OPTIONS, hostErrorText } from "./host-options.ts";
+import { sessionFacet } from "./session.ts";
 
 export type CoreHost = Host<Principal, Revocation>;
 
@@ -48,39 +46,26 @@ const hostFailures = (log: Log) => (error: HostError) =>
   log.write("warn", "server.chord", "background failure", { reason: hostErrorText(error) });
 
 /**
- * Serve a running backend on its core host: the core's own facet and the wire's. The backend closes the host when it
- * closes. `upstream` is the link to the server when the core runs as its child, connected before the facets load.
+ * Serve a running backend to clients on the core's host, which the backend closes when it closes. `upstream` is the link
+ * to the server when the core runs as its child, connected before the facet loads.
  */
 export async function openCoreHost(backend: Monchu, upstream?: Link): Promise<CoreHost> {
-  const host = backend.host;
+  const host: CoreHost = createHost<Principal, Revocation>({
+    ...HOST_OPTIONS,
+    address: CoreHost(),
+    principal: { kind: "core" },
+    onError: hostFailures(backend.log),
+  });
+  backend.onClose(() => host.close(context));
   if (upstream !== undefined)
     host.connect(upstream, { principal: { kind: "server" }, trusted: true }, context);
-  // By URL, so each reload imports a fresh copy: TypeScript from source, JavaScript once built.
-  await backend.loadFacets(
-    coreFacet(backend),
-    [new URL(`./session.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)],
-    () => probe(host, backend),
+  const { failed } = await host.load(
+    [{ name: "monchu.session", facet: sessionFacet(backend) }],
+    context,
   );
+  if (failed[0] !== undefined)
+    throw new Error("The core's host did not load", { cause: failed[0].error });
   return host;
-}
-
-/** How long a reload's new wire code has to serve its first objects. */
-const PROBE_MS = 10_000;
-
-/**
- * A reload's check of the wire's new code: what every client opens first (the session, the current root) goes live on
- * it. Objects of the core's own, released at once; the views, which mark a root seen, are left out.
- */
-async function probe(host: CoreHost, backend: Monchu): Promise<void> {
-  const within = withAbortSignal(AbortSignal.timeout(PROBE_MS), context);
-  const options = { readyTimeout: PROBE_MS };
-  const root = await backend.currentRoot();
-  const session = await host.get(Session, {}, within, options);
-  try {
-    (await host.get(Root, { root }, within, options)).release();
-  } finally {
-    session.release();
-  }
 }
 
 /** Where authenticated client sockets go: the host that serves them, which counts them. */
@@ -118,8 +103,10 @@ export function ingress(host: CoreHost): Ingress {
 export type CoreProcess = {
   /** The link to a running core, started first when none runs; one core at a time. */
   start(): Promise<Link>;
-  /** Close the core gracefully, then start a new one. */
+  /** Close the core gracefully, then start a new one, as a person asked: the home's plugins get another try. */
   replace(): Promise<void>;
+  /** The core stopped answering: end it, which counts as a crash. */
+  lost(): Promise<void>;
   stop(): Promise<void>;
   readonly status: ServerStatus["core"];
   /** Hears each change of `status`. */
@@ -226,7 +213,7 @@ export async function openServerHost(
         options.log.write("warn", "server.process", "core link lost", {
           pid: core.status.pid ?? -1,
         });
-        await core.replace();
+        await core.lost();
       })().finally(() => (replacing = undefined));
       await replacing;
       current = await start();

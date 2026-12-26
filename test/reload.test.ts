@@ -5,8 +5,7 @@ import {
   type Extension,
   type Task,
 } from "@earendil-works/pi-durable";
-import { defineFacet, defineRegistry, local } from "@earendil-works/chord";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -259,7 +258,7 @@ describe("in-process reload", () => {
     // Concurrent requests share one reload.
     const reloading = extensions.reload();
     expect(extensions.reload()).toBe(reloading);
-    expect(await reloading).toEqual(["extensions"]);
+    expect(await reloading).toEqual(["config", "skills", "plugins", "mcp"]);
     const sections: string[] = [];
     route(value.faux, (request) => {
       sections.push(...sectionTexts(request.messages));
@@ -285,92 +284,6 @@ describe("in-process reload", () => {
       expect(extensions.registry.snapshot().task("monchu.assess")).toBeDefined();
     } finally {
       await harness.close(context);
-    }
-  });
-
-  it("reloads every facet in one step with the modules they import, and a failing one changes nothing", async () => {
-    const value = await setup();
-    scriptedClassifier(value.models);
-    const extensions = await Extensions.load(value.models, config, value.directory, () => {});
-    const directory = join(value.directory, "probe");
-    await mkdir(directory);
-    const flag = join(directory, "broken");
-    const version = (text: string) =>
-      writeFile(
-        join(directory, "value.ts"),
-        `export const value: string = ${JSON.stringify(text)};`,
-      );
-    await version("v1");
-    // A facet beside the extensions: its setup fails once `broken` exists, and its object fails as it opens, after its
-    // reload committed, on the value v4.
-    await writeFile(
-      join(directory, "facet.mjs"),
-      `
-      import { defineFacet, defineRegistry, local } from ${JSON.stringify(import.meta.resolve("@earendil-works/chord"))};
-      import { existsSync } from "node:fs";
-      import { value } from "./value.ts";
-      const Values = defineRegistry("test.values", { version: 1 });
-      const Probe = local("test.probe", { version: 1, params: {}, members: {} });
-      export default defineFacet((host, self) => {
-        if (existsSync(${JSON.stringify(flag)})) throw new Error("broken probe");
-        host.serve(Values, { compose: (table) => table[0]?.value });
-        self.contribute(Values, value);
-        host.serve(Probe, (_params, self) => {
-          self.open(async () => {
-            if (value === "v4") throw new Error("broken open");
-            return value;
-          }, () => {});
-          return {};
-        });
-      });
-      `,
-    );
-    // As the wire's facets are checked: the object goes live on the new code.
-    const Probe = local("test.probe", { version: 1, params: {}, members: {} });
-    const probe = async () =>
-      (await extensions.host.get(Probe, {}, context, { readyTimeout: 1000 })).release();
-    try {
-      await extensions.loadFacets(
-        { name: "test.base", facet: defineFacet(() => {}) },
-        [pathToFileURL(join(directory, "facet.mjs"))],
-        probe,
-      );
-      const values = await extensions.host.registry(
-        defineRegistry<string, string | undefined>("test.values", { version: 1 }),
-        context,
-      );
-      expect(values.value).toBe("v1");
-      await version("v2");
-      expect(await extensions.reload()).toEqual(["extensions", "facet"]);
-      expect(values.value).toBe("v2");
-
-      const installed = extensions.registry.snapshot();
-      const skills = extensions.skills;
-      // A typo fails the reload and says where.
-      await writeFile(join(directory, "value.ts"), "export const value: string = ;");
-      await expect(extensions.reload()).rejects.toThrow(/value\.ts:1: Expression expected/);
-      expect(values.value).toBe("v2");
-      await version("v3");
-      await writeFile(flag, "");
-      await expect(extensions.reload()).rejects.toThrow("broken probe");
-      expect(values.value).toBe("v2");
-      expect(extensions.registry.snapshot()).toBe(installed);
-      expect(extensions.skills).toBe(skills);
-
-      await rm(flag);
-      await extensions.reload();
-      expect(values.value).toBe("v3");
-      expect(extensions.skills).not.toBe(skills);
-
-      // New code whose object fails as it opens goes back to the code that served, and installs nothing.
-      const served = extensions.registry.snapshot();
-      await version("v4");
-      await expect(extensions.reload()).rejects.toThrow(/fails to serve.*broken open/);
-      expect(values.value).toBe("v3");
-      expect(extensions.registry.snapshot()).toBe(served);
-      await probe();
-    } finally {
-      await extensions.close();
     }
   });
 

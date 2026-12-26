@@ -81,7 +81,7 @@ describe("a home that breaks the core", () => {
     const monchu = await serve(home);
     try {
       const texts = await frontTexts(monchu.client);
-      await waitFor(() => texts().some((text) => text.includes("child not ready in time")));
+      await waitFor(() => texts().some((text) => text.includes("not ready in 60s")));
       await answers(monchu.client, "hi");
     } finally {
       await monchu.stop();

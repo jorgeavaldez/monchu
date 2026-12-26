@@ -80,11 +80,8 @@ export type RunSettings = {
 
 export type Settings = ReturnType<typeof resolveSettings>;
 
-/**
- * 40% of a 1M window; 38% of a 500k one (about 190k, as GPT-6.1 Sol's price doubles past 272k); 70% of anything
- * smaller.
- */
-const DEFAULT_CONTEXT_CAP: Record<string, number> = { 0: 70, 500000: 38, 1000000: 40 };
+/** 40% of a 1M window (400k), 70% of anything smaller (190k of Codex's 272k). */
+const DEFAULT_CONTEXT_CAP: Record<string, number> = { 0: 70, 1000000: 40 };
 
 /**
  * The prompt cache lifetimes Monchu gets, as it asks for the longest retention each offers: Anthropic's 1h TTL
@@ -97,7 +94,7 @@ const DEFAULT_CACHE_WINDOWS: Record<string, number> = {
   "openai-codex": 30,
 };
 
-/** The cap's tiers for people: "40% of 1M windows, 38% of 500k, 70% of smaller". */
+/** The cap's tiers for people: "40% of 1M windows, 70% of smaller". */
 export function describeContextCap(settings: Settings): string {
   const size = (tokens: number) =>
     tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}k`;

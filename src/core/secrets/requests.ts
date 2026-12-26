@@ -88,7 +88,7 @@ export async function answerRequests(
   for (const { id, text, requestId } of result.roots) {
     const conversation = await harness.conversation(id, context);
     await conversation?.submit(
-      { type: "input", content: text, requestId, whenBusy: "steer" },
+      { type: "input", content: text, requestId, whenBusy: "steer", onAbort: "keep" },
       context,
     );
   }

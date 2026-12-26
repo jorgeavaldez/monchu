@@ -1,7 +1,4 @@
-/**
- * What `extensions.ts` and the process that loads it share: what a build reads and what it makes. Only types, so the
- * fresh copies a reload imports and the core's own agree without pulling the build's code into the core.
- */
+/** What `extensions.ts` builds from, and what it makes. */
 import type { MutableModels } from "@earendil-works/pi-ai";
 import type { Extension, Tx } from "@earendil-works/pi-durable";
 import type { MonchuConfig, ModelRole, Settings } from "./config.ts";
@@ -47,9 +44,7 @@ export type Build = {
   extensions: Extension[];
   /** Left out of the host default selection and added to the root; workers inherit them, since Durable copies the root's agent into each conversation it owns. */
   root: Extension[];
-  /** Deferred tool groups: installed, left out of the host default selection, and loaded by `tool_search`. */
-  groups: Extension[];
-  /** Group extension names that conversations on the Claude Code bridge load from the start. */
+  /** The deferred tools conversations on the Claude Code bridge load from the start. */
   preload: string[];
   /** How the Claude Code bridge declares the tools. */
   claude: ClaudeTools;

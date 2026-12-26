@@ -1,6 +1,7 @@
-import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { cleanupSessionResources, type Message, type Models } from "@earendil-works/pi-ai";
 import {
   CompactionTask,
+  DEFAULT_COMPACTION_POLICY,
   defineExtension,
   hook,
   LiveDoc,
@@ -12,15 +13,40 @@ import {
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveSettings, type RunSettings, type Settings } from "./config.ts";
-import { CAP_COMPACTION } from "./context-cap.ts";
+import { contextCapPercent, resolveSettings, type RunSettings, type Settings } from "./config.ts";
+import { AutoCompactDoc, autoCompacts, CAP_COMPACTION } from "./context-cap.ts";
 import { formatSkillsForPrompt, loadSkills, type ResourceDiagnostic } from "./skills/index.ts";
 
+/** How far past a model's cap a run may get while its compaction runs beside it, before the next request waits. */
+const CAP_SLACK = DEFAULT_COMPACTION_POLICY.backgroundTokens;
+
+/**
+ * Where Durable compacts each model's conversations in the middle of a run, between two requests: at the model's cap,
+ * beside the run, which goes on. `ContextCap` compacts at the end of an answer, while the prompt is still cached.
+ */
+function capPolicies(settings: Settings, models: Pick<Models, "getModels">) {
+  return Object.fromEntries(
+    models.getModels().flatMap(({ provider, id, contextWindow }) => {
+      const percent = contextCapPercent(settings, contextWindow);
+      if (percent === undefined) return [];
+      const reserveTokens = Math.floor(contextWindow * (1 - percent / 100)) - CAP_SLACK;
+      return reserveTokens <= settings.compaction.reserveTokens
+        ? []
+        : [[`${provider}/${id}`, { reserveTokens, backgroundTokens: CAP_SLACK }]];
+    }),
+  );
+}
+
 /** Durable's run policy, resolving the latest loaded settings and default extensions on every read. */
-export function harnessSettings(current: {
-  readonly settings: Settings;
-  defaults(): readonly Extension[];
-}): HarnessSettings {
+export function harnessSettings(
+  current: {
+    readonly settings: Settings;
+    defaults(): readonly Extension[];
+  },
+  models: Pick<Models, "getModels">,
+): HarnessSettings {
+  /** The caps of the settings last read: settings change only by a reload. */
+  let caps: { of: Settings; policies: ReturnType<typeof capPolicies> } | undefined;
   return {
     get extensions() {
       return current.defaults();
@@ -38,7 +64,9 @@ export function harnessSettings(current: {
       };
     },
     get compaction() {
-      return current.settings.compaction;
+      const { settings } = current;
+      if (caps?.of !== settings) caps = { of: settings, policies: capPolicies(settings, models) };
+      return { ...settings.compaction, modelOverrides: caps.policies };
     },
     get retry() {
       return current.settings.retry;
@@ -49,10 +77,17 @@ export function harnessSettings(current: {
     get followUpMode() {
       return current.settings.followUpMode;
     },
-    // Worker deliveries and plugins' tasks wait inside a phase for as long as a run takes, and a task cut off that
-    // many times in a row would end: no crash count ends one. The server's supervisor bounds a core that keeps crashing.
-    restartLimit: Number.POSITIVE_INFINITY,
+    // Reports queued behind a run that failed start the next one, rather than wait for someone to write.
+    afterFailedRun: "continue",
   };
+}
+
+/** The size of the newest request among `messages`, with its reply. */
+function requestTokens(messages: readonly Message[]): number {
+  const reply = messages.findLast((message) => message.role === "assistant");
+  if (reply?.role !== "assistant") return 0;
+  const { input, cacheRead, cacheWrite, output } = reply.usage;
+  return input + cacheRead + cacheWrite + output;
 }
 
 function warning(diagnostic: ResourceDiagnostic): string {
@@ -94,6 +129,22 @@ export function createContext(
       hooks: [
         hook(CompactionTask, {
           beforeCompact: async (compaction, api, context) => {
+            // Turned off with /autocompact: only a context about to fill the model's window compacts.
+            if (compaction.reason === "threshold") {
+              const toggled = await api.snapshot(AutoCompactDoc, context);
+              const { model } = await api.agent(context);
+              const window =
+                model === undefined
+                  ? undefined
+                  : api.models.getModel(model.provider, model.modelId)?.contextWindow;
+              const room = settings.compaction.reserveTokens + CAP_SLACK;
+              if (
+                !autoCompacts(toggled, api.conversationId, settings.autoCompact) &&
+                window !== undefined &&
+                requestTokens(compaction.messages) < window - room
+              )
+                return { kind: "decline" as const };
+            }
             // Never cut a running turn short to compact: it keeps its request, and its provider notices the shorter
             // context once the summary is placed. The cap waits for the run's final answer instead.
             if ((await api.snapshot(LiveDoc, api.conversationId, context))?.run !== undefined)

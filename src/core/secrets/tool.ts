@@ -34,6 +34,9 @@ import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 import { Type } from "typebox";
 import { isPark } from "../tools/park.ts";
 
+/** The most a script gets of one command's output, its end: Durable's own bound for programs. */
+const SCRIPT_OUTPUT_CHARS = 1024 * 1024;
+
 /** `$NAME` and `${NAME}` in a shell command. */
 const SHELL_REFERENCE = /\$\{?([A-Z][A-Z0-9_]*)\}?/g;
 /** `$env:NAME` in a PowerShell command. */
@@ -113,6 +116,7 @@ export function redacting<P extends TSchema>(
       if (known.length === 0) return tool.execute(args, api, context);
       const stream = new StreamRedactor(known);
       const decoder = new TextDecoder();
+      let whole = "";
       const wrapped: ToolExecutionApi = {
         ...api,
         outputWindow: undefined,
@@ -120,7 +124,21 @@ export function redacting<P extends TSchema>(
           const safe = stream.push(
             typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }),
           );
+          if (api.caller === "tools") whole = (whole + safe).slice(-SCRIPT_OUTPUT_CHARS);
           if (safe !== "" || skipped !== undefined) api.output(safe, skipped);
+        },
+        // Read once the command ended: what the redactor held back is output too. A script gets all of it, as it would
+        // without the redactor, whose output has no window to read the rest from.
+        retainedOutput: () => {
+          const rest = stream.end();
+          if (rest !== "") {
+            whole = (whole + rest).slice(-SCRIPT_OUTPUT_CHARS);
+            api.output(rest);
+          }
+          const retained = api.retainedOutput();
+          return api.caller === "tools" && whole.length > retained.text.length
+            ? { text: whole, truncated: whole.length === SCRIPT_OUTPUT_CHARS }
+            : retained;
         },
       };
       try {

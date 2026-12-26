@@ -1148,8 +1148,10 @@ export function memoryDial(
  * The core "process" in this test process: each start opens a backend and serves it over a memory link, as the forked
  * child does over IPC; a stop closes it the same graceful way. `starts` counts the cores it opened.
  */
-export function memoryCore(open: () => Promise<Monchu>): CoreProcess & { readonly starts: number } {
-  let running: { link: Link; close(): Promise<void> } | undefined;
+export function memoryCore(
+  open: () => Promise<Monchu>,
+): CoreProcess & { readonly starts: number; readonly host: CoreHost | undefined } {
+  let running: { link: Link; host: CoreHost; close(): Promise<void> } | undefined;
   let starting: Promise<Link> | undefined;
   let state: ServerStatus["core"]["state"] = "stopped";
   let starts = 0;
@@ -1166,7 +1168,7 @@ export function memoryCore(open: () => Promise<Monchu>): CoreProcess & { readonl
       const backend = await open();
       const [up, down] = memoryLinkPair();
       const served = await serveUpstream(backend, up);
-      running = { link: down, close: served.close };
+      running = { link: down, host: served.host, close: served.close };
       starts++;
       since = Date.now();
       set("running");
@@ -1189,7 +1191,7 @@ export function memoryCore(open: () => Promise<Monchu>): CoreProcess & { readonl
     since = null;
     set("stopped");
   };
-  // One step at a time, as Chord's host manager runs them: a start waits for a stop that runs.
+  // One step at a time, as the server runs them: a start waits for a stop that runs.
   let queue: Promise<unknown> = Promise.resolve();
   const serialized = <T>(step: () => Promise<T>): Promise<T> => {
     const next = queue.then(step, step);
@@ -1199,6 +1201,7 @@ export function memoryCore(open: () => Promise<Monchu>): CoreProcess & { readonl
   return {
     start: () => serialized(start),
     stop: () => serialized(stop),
+    lost: () => serialized(stop),
     replace: () =>
       serialized(async () => {
         await stop();
@@ -1209,6 +1212,9 @@ export function memoryCore(open: () => Promise<Monchu>): CoreProcess & { readonl
     },
     get starts() {
       return starts;
+    },
+    get host() {
+      return running?.host;
     },
     onStatus: (listener) => void listeners.add(listener),
   };

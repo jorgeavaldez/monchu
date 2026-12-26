@@ -150,8 +150,8 @@ describe("server", () => {
       await root.submit("before", "server:1", "followUp");
       await waitFor(() => said("before") && !presentation(view.value).busy);
 
-      // A reload swaps the core's code; the client's socket and view stay, and nothing says the core went away.
-      expect(await client.reload()).toEqual(["extensions", "session"]);
+      // A reload builds the extensions again; the client's socket and view stay, and nothing says the core went away.
+      expect(await client.reload()).toEqual(["config", "skills", "plugins", "mcp"]);
       await root.submit("reloaded", "server:2", "followUp");
       await waitFor(() => said("reloaded") && !presentation(view.value).busy);
       expect(closed).toEqual([false]);
@@ -214,13 +214,12 @@ describe("server", () => {
 
 describe("server that starts its core itself", () => {
   it("holds the core's link with no client, as a core whose link nobody takes would close itself", async () => {
-    const cores: Monchu[] = [];
-    const { core, server, close } = await openServer((backend) => cores.push(backend));
+    const { core, server, close } = await openServer();
     try {
       await server.startCore();
       expect(core.starts).toBe(1);
       // The route took the new core's link: the server's own hold reached it.
-      await waitFor(() => cores[0]?.host.references(CoreLink).value.length === 1);
+      await waitFor(() => core.host?.references(CoreLink).value.length === 1);
     } finally {
       await close();
     }

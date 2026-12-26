@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { takeLock } from "../src/core/lock.ts";
 import {
   install,
   installedVersion,
@@ -41,8 +41,7 @@ describe("monchu update", () => {
 
   it("refuses while a Monchu holds the home, before touching npm", async () => {
     const { directory } = await setup();
-    const owner = new DatabaseSync(join(directory, "owner.sqlite"));
-    owner.exec("BEGIN EXCLUSIVE");
+    const unlock = await takeLock(directory, "core");
     try {
       expect(await update(directory, "1.2.0")).toEqual({
         code: 1,
@@ -50,7 +49,7 @@ describe("monchu update", () => {
         err: `Monchu is running on ${directory}. Type /update in it, or quit it (/quit) first.`,
       });
     } finally {
-      owner.close();
+      await unlock();
     }
   });
 

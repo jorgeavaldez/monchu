@@ -5,8 +5,8 @@ import {
   type Models,
 } from "@earendil-works/pi-ai";
 import {
-  AgentDoc,
   configure,
+  ConversationBusy,
   defineDoc,
   InboxDoc,
   LiveDoc,
@@ -17,8 +17,7 @@ import {
   type EntryId,
   type EntryRecord,
   type Harness,
-  type InboxItem as QueuedItem,
-  type SubmissionId,
+  type WithdrawnInput,
   type Observation,
   type Observer,
   type Tx,
@@ -37,10 +36,10 @@ import type {
 import { shortId } from "../api/ids.ts";
 import type { InputEvent, PluginCommandContext } from "../plugin.ts";
 import {
-  replyText,
   noticeText,
   parseRootNotice,
   parseWorkerNotice,
+  replyText,
   systemNoticeSummary,
   type WhenBusy,
 } from "../api/notices.ts";
@@ -67,7 +66,7 @@ import { findItem, InboxItemsDoc, type InboxItem } from "./inbox.ts";
 import { ClientNoticesDoc, setStatus } from "./plugin-shapes.ts";
 import type { Extensions } from "./reload.ts";
 import { IMAGE_BUDGET_BYTES, imageBytes, images } from "./tools/images.ts";
-import { attachPlugins, preloadGroups } from "./tools/tool-search.ts";
+import { preloadTools } from "./tools/tool-search.ts";
 import { resolveDirectory } from "./workdir.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -115,17 +114,9 @@ export async function prepareFront(
   id: ConversationId,
   extensions: Extensions,
 ): Promise<void> {
-  // Groups the root already loaded and its plugins stay, in place: dropping one at a restart changes its tools and
-  // costs the prompt cache. Plugins it lacks append after them.
-  const selected = (await tx.doc(AgentDoc, id)).extensions;
-  const names = Array.isArray(selected) ? selected : (selected?.add ?? []);
-  const kept = [...extensions.groups, ...extensions.attached]
-    .filter((extension) => names.includes(extension.name))
-    .sort((left, right) => names.indexOf(left.name) - names.indexOf(right.name));
-  const added = extensions.attached.filter((extension) => !names.includes(extension.name));
   await configure(tx, id, {
     // Goals, memory and roots are not in the host default. Workers get them too: a new worker copies this agent.
-    extensions: { add: [...extensions.root, ...kept, ...added] },
+    extensions: { add: extensions.root },
     instructions: FRONT_INSTRUCTIONS,
   });
   await applyFrontRole(tx, id, extensions.config.front, extensions.preload);
@@ -143,20 +134,18 @@ export async function applyFrontRole(
     ...(picks.model ? {} : { model: { provider: role.provider, modelId: role.modelId } }),
     ...(picks.thinkingLevel ? {} : { thinkingLevel: role.thinkingLevel }),
   });
-  await preloadGroups(tx, id, preload);
+  await preloadTools(tx, id, preload);
 }
 
 /**
- * Bring a root and every worker under it up to the current build: the preloaded tool groups on the Claude Code bridge
- * and the home plugins, so a group or plugin added reaches existing conversations once, at a reload or start, instead
- * of mid-run.
+ * Bring a root and every worker under it up to the current build's preloaded tools on the Claude Code bridge, so one
+ * added reaches existing conversations once, at a reload or start, instead of mid-run.
  */
-export async function selectAll(
+export async function preloadAll(
   harness: Harness,
   rootId: ConversationId,
-  extensions: Pick<Extensions, "preload" | "attached">,
+  preload: readonly string[],
 ): Promise<void> {
-  const attached = extensions.attached.map((extension) => extension.name);
   const ids: ConversationId[] = [];
   for (const pending = [rootId]; pending.length;) {
     const id = pending.pop();
@@ -166,10 +155,7 @@ export async function selectAll(
       pending.push(worker.conversationId);
   }
   await harness.commit(async (tx) => {
-    for (const id of ids) {
-      await preloadGroups(tx, id, extensions.preload);
-      await attachPlugins(tx, id, attached);
-    }
+    for (const id of ids) await preloadTools(tx, id, preload);
   }, context);
 }
 
@@ -190,14 +176,15 @@ export type FrontHost = {
 
 /** One root's front and crew, in process: the core's `RootClient`. */
 /**
- * A queued input's text when it is the user's own message (not a worker's, a root's or a system notice): what the
- * editor gets back. A message with attachments comes back as its text and their note: sent again, it still names them.
+ * A withdrawn input's text when it is the user's own message (not a notice someone submitted without `onAbort: "keep"`):
+ * what the editor gets back. A message with attachments comes back as its text and their note: sent again, it still
+ * names them.
  */
-function userText(item: Exclude<QueuedItem, { mode: "write" }>): string | undefined {
+function userText({ content }: WithdrawnInput): string | undefined {
   const text =
-    typeof item.content === "string"
-      ? item.content
-      : item.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
+    typeof content === "string"
+      ? content
+      : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
   return parseWorkerNotice(text) === undefined &&
     parseRootNotice(text) === undefined &&
     systemNoticeSummary(text) === undefined
@@ -738,59 +725,40 @@ export class Front implements RootClient {
 
   /**
    * Stop the front only. Returns the user's own queued messages, oldest first, withdrawn so the caller can put them
-   * back in the editor. The abort withdraws the rest as before: a worker report is posted again, an update is dropped.
+   * back in the editor. What agents and Monchu queued stays, and starts the front's next turn.
    */
   async abort(): Promise<string[]> {
     const front = await this.conversation();
-    // The front never gets them, so plugins that follow it drop them too.
-    const drop = async (tx: Tx, ids: readonly SubmissionId[]) => {
-      for (const id of ids)
-        await this.host.extensions.plugin.front.change(
-          { submission: id, text: undefined, messages: [] },
-          tx,
-          front.id,
-        );
-    };
-    const restored = await front.commit(async (tx) => {
-      const inbox = await tx.doc(InboxDoc, front.id);
-      const mine = inbox.items.flatMap((item) => {
-        if (item.mode === "write") return [];
-        const text = userText(item);
-        return text === undefined ? [] : [{ id: item.id, text }];
-      });
-      for (const { id } of mine) {
-        tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
-        inbox.items.splice(
-          inbox.items.findIndex((item) => item.id === id),
-          1,
-        );
-      }
-      await drop(
-        tx,
-        mine.map(({ id }) => id),
-      );
-      return mine.map((item) => item.text);
-    }, context);
-    // A message queued between that commit and the abort's is withdrawn by the abort: it comes back too.
     const { withdrawn } = await front.abort(context);
-    const late = withdrawn.flatMap((item) => {
+    const mine = withdrawn.flatMap((item) => {
       const text = item.conversationId === front.id ? userText(item) : undefined;
       return text === undefined ? [] : [{ id: item.id, text }];
     });
-    if (late.length > 0) {
-      await front.commit(
-        (tx) =>
-          drop(
+    // The front never gets them, so plugins that follow it drop them too.
+    if (mine.length > 0)
+      await front.commit(async (tx) => {
+        for (const { id } of mine)
+          await this.host.extensions.plugin.front.change(
+            { submission: id, text: undefined, messages: [] },
             tx,
-            late.map(({ id }) => id),
-          ),
-        context,
-      );
-      restored.push(...late.map(({ text }) => text));
-    }
+            front.id,
+          );
+      }, context);
     const provider = await this.host.harness.snapshot(ProviderDoc, front.id, context);
     if (provider !== undefined) cleanupSessionResources(provider.sessionId);
-    return restored;
+    await this.continueQueued();
+    return mine.map(({ text }) => text);
+  }
+
+  /** Start the front's next turn with what is queued while it is idle: a stop, or a crash after one, left it there. */
+  async continueQueued(): Promise<void> {
+    const front = await this.conversation();
+    const inbox = await this.host.harness.snapshot(InboxDoc, front.id, context);
+    if (!inbox?.items.some((item) => item.mode !== "write")) return;
+    await front.submit({ type: "continue" }, context).catch((error: unknown) => {
+      // A run takes them already.
+      if (!(error instanceof ConversationBusy)) throw error;
+    });
   }
 
   /** The model and thinking level of the front or a worker, its role's default, and the chat models with credentials. */
@@ -824,7 +792,7 @@ export class Front implements RootClient {
         (await tx.doc(FrontPicks, conversation.id))["model" in pick ? "model" : "thinkingLevel"] =
           !saveDefault;
       await configure(tx, conversation.id, pick);
-      await preloadGroups(tx, conversation.id, this.host.extensions.preload);
+      await preloadTools(tx, conversation.id, this.host.extensions.preload);
     }, context);
   }
 

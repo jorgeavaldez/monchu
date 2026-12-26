@@ -7,9 +7,10 @@ import { ipcLink, type IpcPort, type Link } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Server } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
+import { LockHeld } from "../core/lock.ts";
 import { containPluginFault } from "../core/plugins.ts";
 import { openCoreHost, type CoreHost } from "./host.ts";
-import { childControl } from "./manager.ts";
+import { CLOSE, LOCKED_EXIT, READY } from "./process.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -40,30 +41,23 @@ export async function runCore(open: () => Promise<Monchu>): Promise<void> {
   };
   process.on("uncaughtException", fatal);
   process.on("unhandledRejection", fatal);
-  const control = childControl();
-  try {
-    await control.lock();
-  } catch (error) {
-    control.fatal(error);
-    return;
-  }
-  let backend: Monchu;
-  try {
-    backend = await open();
-  } catch (error) {
-    control.fatal(error);
-    return;
-  }
+  const backend = await open().catch((error: unknown) => {
+    if (!(error instanceof LockHeld)) throw error;
+    console.error(error.message);
+    process.exit(LOCKED_EXIT);
+  });
   const core = await serveUpstream(backend, ipcLink(channel()));
   const closed = Promise.withResolvers<void>();
   const close = () => core.close().finally(() => closed.resolve());
-  control.onShutdown(close);
+  process.on("message", (message: unknown) => {
+    if (message === CLOSE) void close();
+  });
   process.once("disconnect", () => void close());
   // A service manager signals every process of the service at once, and a console's Ctrl-C reaches a Windows child:
   // the core closes as cleanly then as when its server asks.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.once(signal, () => void close());
-  control.ready();
+  process.send?.(READY);
   await closed.promise;
 }
 

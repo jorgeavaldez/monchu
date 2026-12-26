@@ -18,7 +18,7 @@ import type { Context } from "@earendil-works/chord/context";
  * Whether the cap compacts on its own on this device, as `/autocompact` set it: everywhere (`all`), and for single
  * conversations, which win. Unset follows `settings.compaction.auto`.
  */
-const AutoCompactDoc = defineDoc<{ all?: boolean; conversations: Record<string, boolean> }>({
+export const AutoCompactDoc = defineDoc<{ all?: boolean; conversations: Record<string, boolean> }>({
   kind: "monchu.autocompact",
   version: 1,
   scope: "session",
@@ -27,7 +27,7 @@ const AutoCompactDoc = defineDoc<{ all?: boolean; conversations: Record<string, 
 });
 
 /** Whether the cap compacts conversation `id` on its own. */
-function autoCompacts(
+export function autoCompacts(
   state:
     | { readonly all?: boolean; readonly conversations: Readonly<Record<string, boolean>> }
     | undefined,
@@ -91,9 +91,9 @@ const WORKER_COMPACTION_FOCUS =
 
 /**
  * Compacts a conversation once a final answer leaves its context above `percent(window)` of its model's window, so its
- * next turn starts small however late it comes: Durable compacts on its own only near the window's end, and only when a
- * turn starts. Only at a natural boundary, never cutting work short: the answer ended its run and nothing waits in its
- * queue. Busy again by then, it is left for its next final answer. `undefined` turns it off for that window.
+ * next turn starts small however late it comes: Durable compacts only as a request starts, when the prompt cache of an
+ * idle conversation may be gone. A run that passes the cap is Durable's to compact, between its requests (see
+ * `harnessSettings`). `undefined` turns it off for that window.
  */
 export class ContextCap {
   private readonly pending = new Set<ConversationId>();

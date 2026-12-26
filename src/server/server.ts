@@ -6,6 +6,7 @@
  * page's socket whenever it puts the page away, and a page can't start a server again.
  */
 import { loadWebConfig } from "../core/config.ts";
+import { takeLock } from "../core/lock.ts";
 import {
   install,
   installedVersion,
@@ -15,8 +16,7 @@ import {
 } from "../core/update.ts";
 import { Log } from "../telemetry/log.ts";
 import { openServerHost } from "./host.ts";
-import { takeLock } from "./manager.ts";
-import { forkedCore, lockName } from "./process.ts";
+import { forkedCore } from "./process.ts";
 import { serveSocket, socketPath } from "./socket.ts";
 
 /** How long a background server waits for a client after the last one left: long enough to reconnect. */
@@ -39,9 +39,7 @@ export async function runServer(options: {
   say(line: string): void;
 }): Promise<ServerEnd> {
   const { home } = options;
-  const unlock = await takeLock(lockName(home, "server")).catch(() => {
-    throw new Error(`another Monchu server runs for ${home}`);
-  });
+  const unlock = await takeLock(home, "server");
   const log = new Log(home);
   const ended = Promise.withResolvers<ServerEnd>();
   // Why it ends, in the log: a server that is gone without a reason there was killed.
@@ -53,7 +51,6 @@ export async function runServer(options: {
   };
   const coreEnv = { ...options.firstCoreEnv };
   const core = forkedCore({
-    home,
     entry: options.core.entry,
     args: options.core.args,
     env: coreEnv,

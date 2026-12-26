@@ -720,7 +720,8 @@ function menuToolCalls(home: string): (name: string, params: Data) => Promise<vo
       const result = Promise.withResolvers<void>();
       const timer = setTimeout(
         () => result.reject(new Error(`no result for ${name} ${args}`)),
-        25_000,
+        // The faux model streams a long call's arguments for about 25 seconds.
+        60_000,
       );
       const stop = view.subscribe((state) => {
         const messages = state.entries.flatMap((entry) => entry.model ?? []);
@@ -3065,7 +3066,16 @@ async function journeys(
     await browser("reload");
     await browser("wait", ".transcript .context");
     await browser("focus", ".transcript");
-    await browser("press", "Home");
+    // Each time the reader reaches the top, one more page loads above them.
+    for (let pages = 0; pages < 10; pages++) {
+      await browser("press", "Home");
+      await browser(
+        "wait",
+        "--fn",
+        `!document.querySelector(".transcript .earlier") || document.querySelector(".transcript").scrollTop > 0`,
+      );
+      if ((await page(`!document.querySelector(".transcript .earlier")`)) === true) break;
+    }
     await browser("wait", "--fn", `!document.querySelector(".transcript .earlier")`);
     check(
       (await before("before compacting")) === true,

@@ -1,25 +1,27 @@
 import { defineExtension, defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import { createHash } from "node:crypto";
+import {
+  createMcpToolName,
+  isMcpInputSchemaDeclarable,
+  mcpNamespace,
+  mcpServerSummary,
+  normalizeMcpInputSchema,
+} from "@earendil-works/pi-mcp";
 import { toolExposure, type McpServerConfig } from "./config.ts";
 import type { McpClients, McpListing, McpTool } from "./index.ts";
 import type { ToolGroup } from "../tools/tool-search.ts";
 import { Type } from "typebox";
 
 /**
- * Claude Code declares Monchu's tools as `mcp__monchu__<name>` and the API caps tool names at 64 characters, so MCP
- * tool names stay within the remaining 51.
+ * Claude Code declares Monchu's tools as `mcp__monchu__<name>` and the API caps tool names at 64 characters, so a longer
+ * name gets pi-mcp's hash suffix within the remaining 51.
  */
 const MAX_TOOL_NAME_LENGTH = 51;
 
-/**
- * Pi's MCP tool name, `mcp__<server>__<tool>`, with everything but `[A-Za-z0-9_]` as `_` so it is also the codemode
- * identifier. A name that is too long, or taken by another tool after sanitizing, gets a hash suffix.
- */
 function mcpToolName(server: string, tool: string, isTaken: (name: string) => boolean) {
-  const name = `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
-  if (name.length <= MAX_TOOL_NAME_LENGTH && !isTaken(name)) return name;
-  const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
-  return `${name.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+  const name = createMcpToolName(server, tool, isTaken);
+  if (name.length <= MAX_TOOL_NAME_LENGTH) return name;
+  const suffix = createMcpToolName(server, tool, () => true).slice(-9);
+  return `${name.slice(0, MAX_TOOL_NAME_LENGTH - suffix.length)}${suffix}`;
 }
 
 function tool(
@@ -33,7 +35,7 @@ function tool(
     name,
     description: listed.description ?? `${listed.name} from the ${server} MCP server`,
     // The server validates its own arguments; the declaration is its schema as listed.
-    parameters: Type.Unsafe<Record<string, unknown>>({ type: "object", ...listed.inputSchema }),
+    parameters: Type.Unsafe<Record<string, unknown>>(normalizeMcpInputSchema(listed.inputSchema)),
     // Only tools the server marks read-only may run again after a crash.
     replay: listed.readOnly ? "safe" : "unsafe",
     execute: async (args, _api, context) => {
@@ -48,7 +50,7 @@ function tool(
 
 /**
  * Tools of the MCP servers in `<home>/mcp.json`, from each server's cached listing, exposed as Pi exposes them: `direct`
- * tools in every conversation, `deferred` ones in an `mcp-<server>` group that `tool_search` loads, `codemode` ones (the
+ * tools in every conversation, `deferred` ones in an `mcp__<server>` group that `tool_search` loads, `codemode` ones (the
  * default) in a group only codemode scripts reach, and `hidden` ones not at all. A server that cannot be listed on this
  * device is left out with a warning.
  */
@@ -64,7 +66,16 @@ export async function createMcpTools(
   const listings = await Promise.allSettled(
     enabled.map(([name, config]) => clients.listing(name, config)),
   );
+  const namespaces = new Map<string, string>();
   enabled.forEach(([server, config], index) => {
+    // Names that differ only in `-` and `_` would share their tools' names.
+    const namespace = mcpNamespace(server);
+    const other = namespaces.get(namespace);
+    if (other !== undefined) {
+      warnings.push(`MCP server ${server} is off: its name clashes with ${other}; rename one`);
+      return;
+    }
+    namespaces.set(namespace, server);
     const settled = listings[index];
     if (settled?.status !== "fulfilled") {
       warnings.push(
@@ -80,7 +91,10 @@ export async function createMcpTools(
     const deferred: ToolRegistration[] = [];
     const scripted: ToolRegistration[] = [];
     for (const item of listed.tools) {
-      const exposure = toolExposure(config, item.name);
+      const wanted = toolExposure(config, item.name);
+      // A provider refuses the whole request over a schema it can't take: only scripts get such a tool.
+      const exposure =
+        wanted === "hidden" || isMcpInputSchemaDeclarable(item.inputSchema) ? wanted : "codemode";
       if (exposure === "hidden") continue;
       const name = mcpToolName(server, item.name, (candidate) => names.has(candidate));
       names.add(name);
@@ -89,19 +103,27 @@ export async function createMcpTools(
       else if (exposure === "deferred") deferred.push(registration);
       else scripted.push(registration);
     }
-    const summary = config.description ?? `tools of the ${server} MCP server`;
+    const summary =
+      mcpServerSummary(config.description, listed.instructions) ||
+      `tools of the ${server} MCP server`;
     const details =
       listed.instructions === undefined ? {} : { details: async () => listed.instructions };
     if (deferred.length)
       groups.push({
-        name: `mcp-${server}`,
+        name: namespace,
         summary,
         tools: deferred,
         ...(config.preload === true ? { preload: true } : {}),
         ...details,
       });
     if (scripted.length)
-      groups.push({ name: `mcp-${server}`, summary, tools: scripted, codemode: true, ...details });
+      groups.push({
+        name: namespace,
+        summary,
+        tools: scripted,
+        codemode: true,
+        ...details,
+      });
   });
   return {
     extension: defineExtension({ name: "monchu.mcp-tools", tools: direct }),

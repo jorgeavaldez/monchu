@@ -557,6 +557,7 @@ export default definePlugin((monchu) => {
                   `The routing helper is sure the user's last message needs a worker, and nothing was routed for it. If it is authorized work, route it now to the worker whose line of context it continues, or start one, then tell the user in one short line. If you already handled it, reply with one short line.\nRequest: ${task.input.message.slice(0, 2000)}`,
                 ),
                 whenBusy: "followUp",
+                onAbort: "keep",
                 requestId: `assessment:${task.id}`,
               },
               context,

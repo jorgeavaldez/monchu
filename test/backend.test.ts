@@ -11,6 +11,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { afterEach, describe, expect, it } from "vitest";
 import { Monchu } from "../src/core/backend.ts";
 import { loadConfig } from "../src/core/config.ts";
@@ -158,7 +159,7 @@ export default () => {
       expect(auth).toEqual({});
       if (smoke) {
         await expect(
-          readFile(join(value.directory, ".monchu", "owner.sqlite")),
+          readFile(join(value.directory, ".monchu", "monchu.sqlite")),
         ).rejects.toMatchObject({ code: "ENOENT" });
         const config: unknown = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
         expect(config).toMatchObject({
@@ -426,7 +427,7 @@ export default () => {
           ? fauxAssistantMessage(
               nested
                 ? fauxToolCall("codemode", {
-                    code: `text(await tools.${tool}({ command: ${JSON.stringify(command)} }))`,
+                    code: `text((await tools.${tool}({ command: ${JSON.stringify(command)} })).output)`,
                   })
                 : fauxToolCall(tool, { command }),
               { stopReason: "toolUse" },
@@ -458,7 +459,7 @@ export default () => {
           .filter((message) => message.role === "toolResult")
           .map(textOf)
           .join("\n");
-        const childEnv: unknown = JSON.parse(results.trim());
+        const childEnv: unknown = JSON.parse(results.slice(results.indexOf("{")).trim());
         expect(childEnv).toEqual({
           HOME: process.env.HOME,
           USERPROFILE: process.env.USERPROFILE,
@@ -940,6 +941,41 @@ export default () => {
     } finally {
       root.dispose();
       await backend.close();
+    }
+  });
+
+  it("answers a notice left queued by a stop that crashed before it started the next turn", async () => {
+    const value = await setup();
+    let holding = true;
+    route(value.faux, async (request, options) => {
+      const text = textOf(lastMessage(request.messages));
+      const signal = options?.signal;
+      if (text === "hold front" && holding && signal !== undefined && !signal.aborted)
+        await once(signal, "abort");
+      return fauxAssistantMessage(`done ${text}`);
+    });
+    const { home, backend } = await openBackend(value);
+    const conversation = await (await front(backend)).conversation();
+    await conversation.submit({ type: "input", content: "hold front" }, context);
+    const notice = await conversation.submit(
+      { type: "input", content: "a job ended", whenBusy: "followUp", onAbort: "keep" },
+      context,
+    );
+    holding = false;
+    // What `abort` does first; the core goes before the rest.
+    await conversation.abort(context);
+    expect((await notice.status(context)).status).toBe("queued");
+    await backend.close();
+    const again = await Monchu.open(home, value.faux.provider);
+    try {
+      const after = await (await front(again)).conversation();
+      await waitFor(async () =>
+        (await after.context(context)).messages.some(
+          (message) => textOf(message) === "done a job ended",
+        ),
+      );
+    } finally {
+      await again.close();
     }
   });
 

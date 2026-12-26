@@ -60,7 +60,7 @@ import { RELOAD_TOOLS } from "./build.ts";
 import { durableHooks, durableTool, rootUi, type Guard } from "./plugin-shapes.ts";
 import { fillPlaceholders, redacting } from "./secrets/tool.ts";
 import type { Vault } from "./secrets/vault.ts";
-import { PLUGIN_PREFIX, type ToolGroup } from "./tools/tool-search.ts";
+import type { ToolGroup } from "./tools/tool-search.ts";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 
 const NAME = /^[a-z][a-z0-9-]{0,47}$/;
@@ -277,7 +277,7 @@ type PluginLoad = {
 export type PluginBuild = {
   /** Bundled plugins' extensions: part of Monchu's own default selection. */
   readonly bundled: Extension[];
-  /** Home plugins' extensions, which every conversation selects by appending them to its own selection. */
+  /** Home plugins' extensions, last in the default selection. */
   readonly attached: Extension[];
   readonly groups: ToolGroup[];
   /** Every plugin's sections, which the `plugins` section renders. */
@@ -1111,7 +1111,7 @@ export class Plugins {
     for (const handler of handlers.session_shutdown)
       instance.shutdown.push((reason) => handler({ type: "session_shutdown", reason }));
     const extension = defineExtension({
-      name: found.source === "bundled" ? `monchu.${found.name}` : `${PLUGIN_PREFIX}${found.name}`,
+      name: found.source === "bundled" ? `monchu.${found.name}` : `plugin.${found.name}`,
       tools: tools.filter((entry) => entry.exposure === "direct").map((entry) => entry.tool),
       hooks: durableHooks(handlers, guard, ui, (toolName, input) =>
         repairs(this.home, toolName, input),

@@ -1,33 +1,25 @@
 /**
- * The core as a child process of the server, through a host manager (`manager.ts`): one core per home (a kernel lock the child
- * takes before it opens the store), started when a client needs it, closed gracefully (the child runs Durable's
- * `close`), and only then killed if it hangs past the grace period.
+ * The core as a child process of the server: one per home (the core takes the home's lock before it opens the store),
+ * started when a client needs it, closed gracefully (it runs Durable's `close`), and killed only if it hangs past the
+ * grace period. They talk over the IPC channel, which carries Chord's link besides the core's `ready` and the server's
+ * `close`.
  *
- * It is also the core's supervisor, so nothing in the home can keep Monchu down. A core that fails to start (it throws,
- * exits or hangs past the ready timeout) is started again at once in safe mode, without home plugins: those are the
- * only code the home adds. A core that crashes once it ran is started again; a second crash within `REPEAT_MS` starts
- * it in safe mode. Safe mode lasts until a person's `/restart`. Each core told why it was started again says so to the
- * front (`RECOVERY_ENV`); durable work it accepted resumes there.
+ * It is also the core's supervisor, so nothing in the home can keep Monchu down. A core that fails to start (it exits or
+ * hangs past the ready timeout) is started again at once in safe mode, without home plugins: those are the only code the
+ * home adds. A core that crashes once it ran is started again; a second crash within `REPEAT_MS` starts it in safe mode.
+ * Safe mode lasts until a person's `/restart`. Each core told why it was started again says so to the front
+ * (`RECOVERY_ENV`); durable work it accepted resumes there.
  */
 import { fork } from "node:child_process";
-import { createHash } from "node:crypto";
-import { resolve } from "node:path";
-import { ChordError, type Link } from "@earendil-works/chord";
+import { ipcLink, type Link } from "@earendil-works/chord";
 import type { ServerStatus } from "../api/contract.ts";
 import type { CoreProcess } from "./host.ts";
-import {
-  createHostManager,
-  forkDriver,
-  forkedInstance,
-  LOCK_ENV,
-  type Driver,
-  type Exit,
-} from "./manager.ts";
 
-/** One name per home, for the core's and the server's locks. */
-export function lockName(home: string, role: "core" | "server"): string {
-  return `monchu-${role}-${createHash("sha256").update(resolve(home)).digest("hex").slice(0, 16)}`;
-}
+/** What the core says once it serves, and what the server says to have it close. */
+export const READY = "monchu:ready";
+export const CLOSE = "monchu:close";
+/** The exit code of a core that found another one holding the home's lock. */
+export const LOCKED_EXIT = 75;
 
 /** What a core started again is told: a `Recovery` as JSON (see `readRecovery`). */
 const RECOVERY_ENV = "MONCHU_RECOVERY";
@@ -70,34 +62,114 @@ const STABLE_MS = 60_000;
 const TAIL_LINES = 12;
 const TAIL_CHARS = 1500;
 
-/**
- * Windows has no process groups, and a detached child there gets a console window of its own: the fork driver does
- * both. This one forks the child hidden and attached, the same way otherwise; the child closes itself when its parent
- * goes (see `child.ts`), which is what the group kill is for elsewhere.
- */
-function windowsDriver(options: {
-  entry: string;
-  args: readonly string[];
-  lock: string;
-  env: Readonly<Record<string, string>>;
-  onOutput(stream: "stdout" | "stderr", chunk: Uint8Array): void;
-}): Driver {
+/** Past this a core that hasn't said it is ready counts as failed, and the next starts in safe mode. */
+const READY_MS = 60_000;
+/** Durable's close ends running work cleanly; a store with much to flush gets time for it. */
+const GRACE_MS = 15_000;
+
+type Exit = { readonly code: number | null; readonly signal: string | null };
+
+/** A core that ended before it was ready. */
+class StartFailed extends Error {
+  readonly locked: boolean;
+  constructor(message: string, locked: boolean) {
+    super(message);
+    this.locked = locked;
+  }
+}
+
+type Child = {
+  readonly pid: number | null;
+  readonly link: Link;
+  /** Resolves once the core serves; rejects with `StartFailed` when it ends or hangs first. */
+  readonly ready: Promise<void>;
+  readonly exited: Promise<Exit>;
+  /** When it said it was ready. */
+  since: number | null;
+  /** This server asked it to close: its exit is no crash. */
+  asked: boolean;
+  /** It stopped answering, so this server ended it: that is one. */
+  lost: boolean;
+  close(): void;
+  /** Kills the core and everything it spawned. */
+  kill(): void;
+};
+
+/** Fork a core. Its output is mirrored to this process's, and told to `onStderr`. */
+function spawnCore(
+  entry: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string>>,
+  onStderr: (chunk: Buffer) => void,
+): Child {
+  // A group of its own, so its whole tree can be killed. Windows has none, and a detached child there gets a console
+  // window: the core runs attached and hidden instead, and closes itself when this process goes (see `child.ts`).
+  const windows = process.platform === "win32";
+  const child = fork(entry, [...args], {
+    env: { ...process.env, ...env },
+    detached: !windows,
+    windowsHide: true,
+    // Chord's frames are bytes.
+    serialization: "advanced",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  child.stdout?.pipe(process.stdout, { end: false });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    onStderr(chunk);
+    process.stderr.write(chunk);
+  });
+  const { pid } = child;
+  const killTree = () => {
+    // It never ran.
+    if (pid === undefined) return;
+    try {
+      if (windows) child.kill();
+      else process.kill(-pid, "SIGKILL");
+    } catch {
+      // Nothing left to kill.
+    }
+  };
+  const exited = new Promise<Exit>((resolve) => {
+    child.once("exit", (code, signal) => {
+      // However it ended, nothing it spawned outlives it.
+      if (!windows) killTree();
+      resolve({ code, signal });
+    });
+    child.once("error", (error) => {
+      // A child that never ran has no exit.
+      if (pid !== undefined) return;
+      onStderr(Buffer.from(`${error.message}\n`));
+      resolve({ code: null, signal: null });
+    });
+  });
+  const ready = Promise.withResolvers<void>();
+  const timer = setTimeout(() => {
+    ready.reject(new StartFailed(`not ready in ${READY_MS / 1000}s`, false));
+  }, READY_MS);
+  child.on("message", (message: unknown) => {
+    if (message === READY) ready.resolve();
+  });
+  void exited.then((exit) => {
+    clearTimeout(timer);
+    ready.reject(new StartFailed(exitText(exit), exit.code === LOCKED_EXIT));
+  });
+  ready.promise.then(
+    () => clearTimeout(timer),
+    () => {},
+  );
   return {
-    spawn() {
-      const child = fork(options.entry, [...options.args], {
-        env: { ...process.env, ...options.env, [LOCK_ENV]: options.lock },
-        serialization: "advanced",
-        stdio: ["ignore", "pipe", "pipe", "ipc"],
-        windowsHide: true,
-      });
-      // Mirrored, as the fork driver does with a tap.
-      for (const stream of ["stdout", "stderr"] as const)
-        child[stream]?.on("data", (chunk: Buffer) => {
-          options.onOutput(stream, chunk);
-          process[stream].write(chunk);
-        });
-      return forkedInstance(child, () => child.kill());
+    pid: pid ?? null,
+    link: ipcLink(child),
+    ready: ready.promise,
+    exited,
+    since: null,
+    asked: false,
+    lost: false,
+    // A child that exited before the channel reported it fails the write: its exit is what counts.
+    close: () => {
+      if (child.connected) child.send(CLOSE, () => {});
     },
+    kill: killTree,
   };
 }
 
@@ -115,11 +187,10 @@ function exitText(exit: Exit): string {
 }
 
 /**
- * The core process: `entry` with `args` runs a core child for `home`, supervised (see the top of this file). `env` is
+ * The core process: `entry` with `args` runs a core child, supervised (see the top of this file). `env` is
  * read at every start, so the server can hand the next core what it needs to say (an update's outcome).
  */
 export function forkedCore(options: {
-  home: string;
   entry: string;
   args: readonly string[];
   env: Record<string, string>;
@@ -130,142 +201,159 @@ export function forkedCore(options: {
    */
   onCrash(crash: { reason: string; safe: boolean; restartIn: number | undefined }): void;
 }): CoreProcess {
-  const lock = lockName(options.home, "core");
-  /** The environment of the child spawned next: `options.env` and its recovery, filled at each spawn. */
-  const env: Record<string, string> = {};
-  /** The running or last child's standard error, line by line, to say why it failed. */
+  /** The running or last core's standard error, line by line, to say why it failed. */
   let tail: string[] = [];
   let partial = "";
-  const onOutput = (stream: "stdout" | "stderr", chunk: Uint8Array) => {
-    if (stream !== "stderr") return;
-    const lines = (partial + Buffer.from(chunk).toString("utf8")).split(/\r?\n/);
+  const onStderr = (chunk: Buffer) => {
+    const lines = (partial + chunk.toString("utf8")).split(/\r?\n/);
     partial = lines.pop() ?? "";
     tail.push(...lines.filter((line) => line.trim() !== ""));
     if (tail.length > TAIL_LINES) tail = tail.slice(-TAIL_LINES);
   };
-  const inner =
-    process.platform === "win32"
-      ? windowsDriver({ entry: options.entry, args: options.args, lock, env, onOutput })
-      : forkDriver({ entry: options.entry, args: options.args, lock, env, onOutput });
   /** Safe mode for every core this server starts, until a person's `/restart`. */
   let safe = false;
   /** What the next core is told about why it starts; cleared once one runs outside safe mode. */
   let recovery: Recovery | undefined;
-  const driver: Driver = {
-    spawn() {
-      tail = [];
-      partial = "";
-      for (const key of Object.keys(env)) delete env[key];
-      Object.assign(env, options.env);
-      const told =
-        recovery ?? (safe ? { safe, reason: "an earlier core failed", at: Date.now() } : undefined);
-      if (told !== undefined) env[RECOVERY_ENV] = JSON.stringify({ ...told, safe });
-      return inner.spawn();
-    },
-  };
-  const listeners = new Set<() => void>();
-  let pid: number | null = null;
-  let since: number | null = null;
-  /** Children this server asked to stop: their exit is no crash. */
-  const stopped = new Set<number>();
+  let state: ServerStatus["core"]["state"] = "stopped";
+  let current: Child | undefined;
   /** Stops asked so far: a start that fails because one came meanwhile is no failure of the core. */
   let stops = 0;
   let crashes = 0;
   let lastCrash: number | undefined;
-  const manager = createHostManager({
-    driver,
-    // Durable's close ends running work cleanly; a store with much to flush gets time for it.
-    grace: 15_000,
-    // Past this a core that hasn't said it is ready counts as failed, and the next starts in safe mode.
-    readyTimeout: 60_000,
-    onExit: (exit) => {
-      const exited = pid;
-      const ran = since;
-      pid = null;
-      since = null;
-      changed();
-      options.onExit(exit);
-      // A start that failed is `running`'s to handle.
-      if (exited === null || stopped.delete(exited)) return;
-      const now = Date.now();
-      if (ran !== null && now - ran >= STABLE_MS) crashes = 0;
-      crashes++;
-      if (lastCrash !== undefined && now - lastCrash < REPEAT_MS) safe = true;
-      lastCrash = now;
-      const count = crashes;
-      const crashed = `it crashed (${exitText(exit)})`;
-      recovery = { safe, reason: crashed, at: now };
-      // The stack it printed as it died can arrive after its exit.
-      void settled().then(() => {
-        const reason = `${crashed}${tailText(tail)}`;
-        if (recovery?.at === now) recovery = { safe, reason, at: now };
-        options.onCrash({
-          reason,
-          safe,
-          restartIn: count > MAX_RESTARTS ? undefined : count === 1 ? 0 : 1000 * 2 ** (count - 2),
-        });
-      });
-    },
-  });
-  const changed = () => {
+  const listeners = new Set<() => void>();
+  const become = (next: typeof state) => {
+    state = next;
     for (const listener of listeners) listener();
   };
-  const running = async (): Promise<Link> => {
-    const asked = stops;
-    let instance;
+  // Starts and stops run one at a time.
+  let queue: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(step: () => Promise<T>): Promise<T> => {
+    const next = queue.then(step);
+    queue = next.catch(() => {});
+    return next;
+  };
+
+  const crashed = (child: Child, exit: Exit) => {
+    const now = Date.now();
+    if (child.since !== null && now - child.since >= STABLE_MS) crashes = 0;
+    crashes++;
+    if (lastCrash !== undefined && now - lastCrash < REPEAT_MS) safe = true;
+    lastCrash = now;
+    const count = crashes;
+    const what = child.lost ? "it stopped answering" : `it crashed (${exitText(exit)})`;
+    recovery = { safe, reason: what, at: now };
+    // The stack it printed as it died can arrive after its exit.
+    void settled().then(() => {
+      const reason = `${what}${tailText(tail)}`;
+      if (recovery?.at === now) recovery = { safe, reason, at: now };
+      options.onCrash({
+        reason,
+        safe,
+        restartIn: count > MAX_RESTARTS ? undefined : count === 1 ? 0 : 1000 * 2 ** (count - 2),
+      });
+    });
+  };
+
+  /** Start one core and wait until it serves. */
+  const startOne = async (): Promise<Child> => {
+    tail = [];
+    partial = "";
+    const told =
+      recovery ?? (safe ? { safe, reason: "an earlier core failed", at: Date.now() } : undefined);
+    const child = spawnCore(
+      options.entry,
+      options.args,
+      {
+        ...options.env,
+        ...(told === undefined ? {} : { [RECOVERY_ENV]: JSON.stringify({ ...told, safe }) }),
+      },
+      onStderr,
+    );
+    current = child;
+    become("starting");
+    void child.exited.then((exit) => {
+      if (current === child) current = undefined;
+      become("stopped");
+      options.onExit(exit);
+      // A start that failed is `start`'s to handle.
+      if (child.since !== null && !child.asked) crashed(child, exit);
+    });
     try {
-      instance = await manager.start();
+      await child.ready;
+    } catch (error) {
+      child.kill();
+      await child.exited;
+      throw error;
+    }
+    child.since = Date.now();
+    // Told once; in safe mode every core hears it, and the front's notice is the same request each time.
+    if (!safe) recovery = undefined;
+    become("running");
+    return child;
+  };
+
+  const start = async (): Promise<Link> => {
+    if (current !== undefined && state === "running") return current.link;
+    const asked = stops;
+    try {
+      return (await startOne()).link;
     } catch (error) {
       // Safe mode failed too, another core holds the home, or a stop ended this start: nothing to recover.
-      const locked = error instanceof ChordError && error.reason === "locked";
-      if (safe || locked || stops !== asked) throw error;
-      // Set before the wait, so no other start runs the home's plugins meanwhile.
-      safe = true;
-      const failed = `it failed to start (${error instanceof Error ? error.message : String(error)})`;
-      recovery = { safe, reason: failed, at: Date.now() };
+      const locked = error instanceof StartFailed && error.locked;
+      if (locked) throw new Error("another Monchu core runs for this home", { cause: error });
       await settled();
-      recovery = { ...recovery, reason: `${failed}${tailText(tail)}` };
-      instance = await manager.start();
+      const failed = `it failed to start (${error instanceof Error ? error.message : String(error)})${tailText(tail)}`;
+      if (safe || stops !== asked) throw new Error(failed, { cause: error });
+      safe = true;
+      recovery = { safe, reason: failed, at: Date.now() };
+      return (await startOne()).link;
     }
-    if (pid !== instance.pid) {
-      pid = instance.pid;
-      since = Date.now();
-      // Told once; in safe mode every core hears it, and the front's notice is the same request each time.
-      if (!safe) recovery = undefined;
-    }
-    changed();
-    return instance.link;
+  };
+
+  /** Have the core close, and kill it once the grace is over. */
+  const end = async (child: Child): Promise<void> => {
+    become("stopping");
+    child.close();
+    const timer = setTimeout(() => child.kill(), GRACE_MS);
+    await child.exited;
+    clearTimeout(timer);
+  };
+  const stop = async (): Promise<void> => {
+    if (current === undefined) return;
+    current.asked = true;
+    await end(current);
   };
   const stopping = () => {
     stops++;
-    if (pid !== null) stopped.add(pid);
+    if (current !== undefined) current.asked = true;
   };
+
   return {
-    start: async () => {
-      changed();
-      return running();
-    },
-    replace: async () => {
-      // A person's restart tries the home's plugins again.
-      safe = false;
-      recovery = undefined;
-      crashes = 0;
-      lastCrash = undefined;
+    start: () => inTurn(start),
+    replace: () => {
       stopping();
-      const stoppedNow = manager.stop();
-      changed();
-      await stoppedNow;
-      await running();
+      return inTurn(async () => {
+        await stop();
+        // A person's restart tries the home's plugins again.
+        safe = false;
+        recovery = undefined;
+        crashes = 0;
+        lastCrash = undefined;
+        await start();
+      });
     },
-    stop: async () => {
+    lost: () =>
+      inTurn(async () => {
+        if (current === undefined) return;
+        current.lost = true;
+        await end(current);
+      }),
+    stop: () => {
       stopping();
-      const stoppedNow = manager.stop();
-      changed();
-      await stoppedNow;
-      changed();
+      return inTurn(stop);
     },
     get status(): ServerStatus["core"] {
-      return { state: manager.status, pid, since };
+      return { state, pid: current?.pid ?? null, since: current?.since ?? null };
     },
     onStatus: (listener) => void listeners.add(listener),
   };

@@ -304,7 +304,7 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
       await ok("codemode", {
         code: `return await tools.mcp__fixture__echo({ text: "over mcp" });`,
       }),
-    ).toContain(String.raw`echo:{\"text\":\"over mcp\"}`);
+    ).toContain('echo:{"text":"over mcp"}');
   });
 
   it("runs the bundled jj plugin's tools", async () => {

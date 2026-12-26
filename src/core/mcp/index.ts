@@ -1,15 +1,24 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import {
+  McpAuthRequiredError,
+  McpClient,
+  McpSessionExpiredError,
+  StdioTransport,
+  StreamableHttpTransport,
+  toMcpModelContent,
+  type LlmContent,
+  type McpTransport,
+} from "@earendil-works/pi-mcp";
+import {
+  McpOAuthAuthorizationRequiredError,
+  type McpOAuthSettings,
+} from "@earendil-works/pi-mcp/oauth";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { McpOAuth, McpSignInRequired, type McpSignInPrompt } from "./auth.ts";
-import { usesOAuth, type McpServerConfig } from "./config.ts";
+import { McpOAuth, type McpSignInPrompt } from "./auth.ts";
+import { usesOAuth, type McpHttpServer, type McpServerConfig } from "./config.ts";
 import type { McpState } from "../../api/reports.ts";
 
 /** A tool as a server lists it, kept in the cache file. */
@@ -22,11 +31,6 @@ export type McpTool = {
 
 /** A server's `tools/list` and `initialize` instructions. */
 export type McpListing = { tools: McpTool[]; instructions?: string };
-
-/** One content block of a tool result, as Monchu passes it to the model. */
-export type McpContent =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
 
 /** Close a server that has had no call for this long; Android kills Termux when it runs too many processes. */
 const IDLE_MS = 5 * 60_000;
@@ -91,7 +95,7 @@ function resolveValue(
 
 type Connection = {
   fingerprint: string;
-  client: Promise<Client>;
+  client: Promise<McpClient>;
   calls: number;
   idle: NodeJS.Timeout | undefined;
   /** The tail of a stdio server's stderr, for error messages. */
@@ -104,12 +108,27 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 /** Identifies a configuration without storing its values, which may name secrets. */
 function fingerprint(config: McpServerConfig): string {
+  const { protocol } = config;
   const launch =
     "url" in config
-      ? { url: config.url, headers: config.headers, auth: config.auth }
+      ? { url: config.url, headers: config.headers, auth: config.auth, oauth: config.oauth }
       : { command: config.command, args: config.args, env: config.env, cwd: config.cwd };
-  return createHash("sha256").update(JSON.stringify(launch)).digest("hex").slice(0, 16);
+  return createHash("sha256")
+    .update(JSON.stringify({ ...launch, protocol }))
+    .digest("hex")
+    .slice(0, 16);
 }
+
+/** Whether a server refused a request until the user signs in to it. */
+function needsSignIn(error: unknown, config: McpServerConfig): boolean {
+  return (
+    error instanceof McpOAuthAuthorizationRequiredError ||
+    (usesOAuth(config) && error instanceof McpAuthRequiredError)
+  );
+}
+
+const signInText = (name: string) =>
+  `MCP server ${name} needs sign-in: run /mcp login ${name} or monchu mcp login ${name}`;
 
 /** Server output worth showing with an error: the last few lines. */
 function tail(stderr: { text: string }): string {
@@ -133,59 +152,6 @@ function listing(value: unknown): McpListing | undefined {
     tools,
     ...(typeof value.instructions === "string" ? { instructions: value.instructions } : {}),
   };
-}
-
-/** MCP result content as model content: text and images pass through, other blocks become text. */
-function content(blocks: unknown): McpContent[] {
-  if (!Array.isArray(blocks)) return [];
-  return blocks.map((block): McpContent => {
-    if (!isObject(block)) return { type: "text", text: JSON.stringify(block) };
-    if (block.type === "text" && typeof block.text === "string")
-      return { type: "text", text: block.text };
-    if (
-      block.type === "image" &&
-      typeof block.data === "string" &&
-      typeof block.mimeType === "string"
-    )
-      return { type: "image", data: block.data, mimeType: block.mimeType };
-    if (block.type === "resource_link" && typeof block.uri === "string")
-      return {
-        type: "text",
-        text: `${typeof block.name === "string" ? `${block.name}: ` : ""}${block.uri}`,
-      };
-    if (block.type === "resource" && isObject(block.resource)) {
-      const resource = block.resource;
-      if (typeof resource.text === "string") return { type: "text", text: resource.text };
-      return { type: "text", text: `[binary resource ${String(resource.uri)}]` };
-    }
-    return { type: "text", text: `[${String(block.type)} content omitted]` };
-  });
-}
-
-/**
- * The HTTP transport as the client's `Transport`. Its `sessionId` getter may be undefined, which the interface's
- * optional property does not allow under `exactOptionalPropertyTypes`, so this delegates instead.
- */
-function httpTransport(inner: StreamableHTTPClientTransport): Transport {
-  const transport: Transport = {
-    start: () => inner.start(),
-    // Only what the HTTP transport reads, with absent options left out rather than undefined.
-    send: (message, options) =>
-      inner.send(message, {
-        ...(options?.resumptionToken === undefined
-          ? {}
-          : { resumptionToken: options.resumptionToken }),
-        ...(options?.onresumptiontoken === undefined
-          ? {}
-          : { onresumptiontoken: options.onresumptiontoken }),
-      }),
-    close: () => inner.close(),
-    setProtocolVersion: (version) => inner.setProtocolVersion(version),
-  };
-  inner.onclose = () => transport.onclose?.();
-  inner.onerror = (error) => transport.onerror?.(error);
-  inner.onmessage = (message: JSONRPCMessage) => transport.onmessage?.(message);
-  return transport;
 }
 
 /**
@@ -248,7 +214,8 @@ export class McpClients {
     tool: string,
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
-  ): Promise<{ content: McpContent[]; isError: boolean }> {
+    retry = true,
+  ): Promise<{ content: LlmContent[]; isError: boolean }> {
     const connection = this.connect(name, config);
     connection.calls++;
     if (connection.idle !== undefined) clearTimeout(connection.idle);
@@ -256,16 +223,20 @@ export class McpClients {
     try {
       const client = await connection.client;
       if (!this.checked.has(name)) void this.check(name, config, client);
-      const result = await client.callTool({ name: tool, arguments: args }, undefined, {
+      const result = await client.callTool(tool, args, {
         ...(signal === undefined ? {} : { signal }),
-        timeout: (config.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
-        resetTimeoutOnProgress: true,
+        timeoutMs: (config.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
+        // Asked for so that a server's progress restarts the timeout.
+        onProgress: () => {},
       });
-      const blocks = content(result.content);
-      if (blocks.length === 0 && result.structuredContent !== undefined)
-        blocks.push({ type: "text", text: JSON.stringify(result.structuredContent) });
-      return { content: blocks, isError: result.isError === true };
+      return { content: await toMcpModelContent(name, result), isError: result.isError === true };
     } catch (error) {
+      if (error instanceof McpSessionExpiredError) {
+        // The server forgot this connection and ran nothing: the call goes again on a new one, once.
+        await this.disconnect(name, connection);
+        if (retry) return await this.call(name, config, tool, args, signal, false);
+      }
+      if (needsSignIn(error, config)) throw new Error(signInText(name), { cause: error });
       const detail = tail(connection.stderr);
       throw new Error(
         `${name}: ${error instanceof Error ? error.message : String(error)}${detail ? `\nServer stderr:\n${detail}` : ""}`,
@@ -308,17 +279,26 @@ export class McpClients {
     if (!usesOAuth(config)) throw new Error(`MCP server ${name} does not use OAuth`);
     const existing = this.connections.get(name);
     if (existing !== undefined) await this.disconnect(name, existing);
-    return this.oauth.logout(name, config.url);
+    return this.oauth.logout(name);
   }
 
-  private oauthSettings(name: string, config: McpServerConfig) {
-    if (!("url" in config) || config.oauth === undefined) return {};
-    const { clientSecret, ...rest } = config.oauth;
+  private oauthSettings(name: string, config: McpHttpServer): McpOAuthSettings {
+    const oauth = config.oauth ?? {};
+    const { clientId, clientSecret, callbackPort, callbackUrl, scope, clientName } = oauth;
+    const { clientRegistration, authServerMetadataUrl } = oauth;
     return {
-      ...rest,
+      ...(clientId === undefined ? {} : { clientId }),
       ...(clientSecret === undefined
         ? {}
         : { clientSecret: resolveValue(clientSecret, this.env, `${name} oauth.clientSecret`) }),
+      ...(callbackPort === undefined ? {} : { callbackPort }),
+      ...(callbackUrl === undefined ? {} : { callbackUrl }),
+      ...(scope === undefined ? {} : { scope }),
+      ...(clientName === undefined ? {} : { clientName }),
+      ...(clientRegistration === undefined ? {} : { clientRegistration }),
+      ...(authServerMetadataUrl === undefined
+        ? {}
+        : { authServerMetadataUrl: new URL(authServerMetadataUrl) }),
     };
   }
 
@@ -343,7 +323,7 @@ export class McpClients {
     } catch (error) {
       await this.disconnect(name, connection);
       const detail = tail(connection.stderr);
-      // On Windows the SDK runs an unresolved command through cmd.exe, which starts fine and then says so on stderr.
+      // On Windows cross-spawn runs an unresolved command through cmd.exe, which starts fine and then says so on stderr.
       const notFound =
         (error instanceof Error && "code" in error && error.code === "ENOENT") ||
         (process.platform === "win32" &&
@@ -354,15 +334,8 @@ export class McpClients {
           `${config.command} is not installed or not on PATH here, so ${name}'s tools are off on this device`,
           { cause: error },
         );
-      if (
-        error instanceof McpSignInRequired ||
-        (error instanceof Error && error.cause instanceof McpSignInRequired)
-      )
-        throw new McpUnavailable(
-          "needs-auth",
-          `MCP server ${name} needs sign-in: run /mcp login ${name} or monchu mcp login ${name}`,
-          { cause: error },
-        );
+      if (needsSignIn(error, config))
+        throw new McpUnavailable("needs-auth", signInText(name), { cause: error });
       throw new McpUnavailable(
         "failed",
         `MCP server ${name} did not list its tools: ${error instanceof Error ? error.message : String(error)}${detail ? `\n${detail}` : ""}`,
@@ -378,7 +351,7 @@ export class McpClients {
   }
 
   /** On the first call of a process, notice a server whose tools changed since they were cached. */
-  private async check(name: string, config: McpServerConfig, client: Client): Promise<void> {
+  private async check(name: string, config: McpServerConfig, client: McpClient): Promise<void> {
     this.checked.add(name);
     try {
       const listed = await this.list(client);
@@ -393,23 +366,14 @@ export class McpClients {
     }
   }
 
-  private async list(client: Client): Promise<McpListing> {
-    const tools: McpTool[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = await client.listTools(cursor === undefined ? {} : { cursor }, {
-        timeout: CONNECT_TIMEOUT_MS,
-      });
-      for (const tool of page.tools)
-        tools.push({
-          name: tool.name,
-          ...(tool.description === undefined ? {} : { description: tool.description }),
-          inputSchema: { ...tool.inputSchema },
-          readOnly: tool.annotations?.readOnlyHint === true,
-        });
-      cursor = page.nextCursor;
-    } while (cursor !== undefined);
-    const instructions = client.getInstructions();
+  private async list(client: McpClient): Promise<McpListing> {
+    const tools = (await client.listTools({ timeoutMs: CONNECT_TIMEOUT_MS })).map((tool) => ({
+      name: tool.name,
+      ...(tool.description === undefined ? {} : { description: tool.description }),
+      inputSchema: tool.inputSchema,
+      readOnly: tool.annotations?.readOnlyHint === true,
+    }));
+    const { instructions } = client;
     return { tools, ...(instructions === undefined ? {} : { instructions }) };
   }
 
@@ -423,13 +387,17 @@ export class McpClients {
     const connection: Connection = {
       fingerprint: key,
       client: (async () => {
-        const client = new Client({ name: "monchu", version: "1.0.0" });
-        const transport = await this.transport(name, config, stderr);
+        const client = new McpClient({
+          name: "monchu",
+          version: "1.0.0",
+          connectTimeoutMs: CONNECT_TIMEOUT_MS,
+          ...(config.protocol === undefined ? {} : { protocol: config.protocol }),
+        });
         // A server that exits drops its connection; the next call starts it again.
-        transport.onclose = () => {
+        client.onClose(() => {
           if (this.connections.get(name) === connection) this.connections.delete(name);
-        };
-        await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
+        });
+        await client.connect(await this.transport(name, config, stderr));
         return client;
       })(),
       calls: 0,
@@ -448,7 +416,7 @@ export class McpClients {
     name: string,
     config: McpServerConfig,
     stderr: { text: string },
-  ): Promise<Transport> {
+  ): Promise<McpTransport> {
     const resolveAll = (values: Record<string, string> | undefined, field: string) =>
       Object.fromEntries(
         Object.entries(values ?? {}).map(([key, value]) => [
@@ -465,35 +433,30 @@ export class McpClients {
           throw new Error(`${name}: log in to ${config.auth.provider} with /login first`);
         headers.Authorization = `Bearer ${token}`;
       }
-      return httpTransport(
-        new StreamableHTTPClientTransport(new URL(config.url), {
-          requestInit: { headers },
-          ...(usesOAuth(config)
-            ? {
-                authProvider: this.oauth.provider(
-                  name,
-                  config.url,
-                  this.oauthSettings(name, config),
-                ),
-              }
-            : {}),
-        }),
-      );
+      return new StreamableHttpTransport({
+        url: config.url,
+        headers,
+        ...(usesOAuth(config)
+          ? {
+              authProvider: this.oauth.provider(name, config.url, () =>
+                this.oauthSettings(name, config),
+              ),
+            }
+          : {}),
+      });
     }
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(this.env)) if (value !== undefined) env[key] = value;
-    const transport = new StdioClientTransport({
+    return new StdioTransport({
       command: expandHome(config.command),
       args: (config.args ?? []).map(expandHome),
       env: { ...env, ...resolveAll(config.env, "env") },
+      inheritEnv: false,
       ...(config.cwd === undefined ? {} : { cwd: resolve(expandHome(config.cwd)) }),
-      // Inherited stderr would write over the terminal UI; keep its tail for error messages.
-      stderr: "pipe",
+      onStderr: (chunk) => {
+        stderr.text = (stderr.text + chunk).slice(-4000);
+      },
     });
-    transport.stderr?.on("data", (chunk: Buffer) => {
-      stderr.text = (stderr.text + chunk.toString()).slice(-4000);
-    });
-    return transport;
   }
 
   private async disconnect(name: string, connection: Connection): Promise<void> {
