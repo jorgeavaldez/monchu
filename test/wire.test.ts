@@ -8,6 +8,7 @@ import { UPLOAD_CHUNK_BYTES } from "../src/api/attachments.ts";
 import { connectRemote, OUTDATED_CORE } from "../src/api/connect.ts";
 import { Root, Session, type Principal } from "../src/api/contract.ts";
 import { shortId } from "../src/api/ids.ts";
+import { noticeText, rootNoticeText, systemNoticeText } from "../src/api/notices.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { MemoryStore } from "../src/core/secrets/vault.ts";
 import { openCoreHost, type CoreHost } from "../src/server/host.ts";
@@ -142,10 +143,18 @@ describe("wire", () => {
         await waitFor(() => presentation(view.value).busy);
         await theirs.submit("chat one", "b:1", "followUp", [], "keep");
         await mine.submit("mine", "u:2", "followUp");
+        // Pasted from the transcript with a question under it: the words are the user's all the same.
+        const pasted = [
+          `${systemNoticeText("home check", "2 problems")}\nwhat is this?`,
+          `${noticeText({ name: "w", status: "completed", text: "done" })}\nis it?`,
+          `${rootNoticeText({ from: id, label: "other", kind: "message", text: "hi" })}\nwho?`,
+        ];
+        for (const [index, text] of pasted.entries())
+          await mine.submit(text, `u:pasted:${index}`, "followUp");
         await theirs.reply(shortId(said.id), "chat two", "b:2", "followUp", [], "keep");
-        await waitFor(() => presentation(view.value).queue.length === 3);
+        await waitFor(() => presentation(view.value).queue.length === 6);
 
-        expect(await mine.abort()).toEqual(["mine"]);
+        expect(await mine.abort()).toEqual(["mine", ...pasted]);
 
         const texts = (role: string) =>
           view.value.entries.flatMap(({ model }) =>

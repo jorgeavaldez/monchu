@@ -37,10 +37,8 @@ import { shortId } from "../api/ids.ts";
 import type { InputEvent, PluginCommandContext } from "../plugin.ts";
 import {
   noticeText,
-  parseRootNotice,
   parseWorkerNotice,
   replyText,
-  systemNoticeSummary,
   type OnAbort,
   type WhenBusy,
 } from "../api/notices.ts";
@@ -175,24 +173,17 @@ export type FrontHost = {
   findRoot(prefix: string): Promise<RootRecord>;
 };
 
-/** One root's front and crew, in process: the core's `RootClient`. */
 /**
- * A withdrawn input's text when it is the user's own message (not a notice someone submitted without `onAbort: "keep"`):
- * what the editor gets back. A message with attachments comes back as its text and their note: sent again, it still
- * names them.
+ * A withdrawn input's text: what the editor gets back. A message with attachments comes back as its text and their
+ * note: sent again, it still names them.
  */
-function userText({ content }: WithdrawnInput): string | undefined {
-  const text =
-    typeof content === "string"
-      ? content
-      : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
-  return parseWorkerNotice(text) === undefined &&
-    parseRootNotice(text) === undefined &&
-    systemNoticeSummary(text) === undefined
-    ? text
-    : undefined;
+function inputText({ content }: WithdrawnInput): string {
+  return typeof content === "string"
+    ? content
+    : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
 }
 
+/** One root's front and crew, in process: the core's `RootClient`. */
 export class Front implements RootClient {
   readonly id: string;
   private readonly host: FrontHost;
@@ -737,10 +728,8 @@ export class Front implements RootClient {
   async abort(): Promise<string[]> {
     const front = await this.conversation();
     const { withdrawn } = await front.abort(context);
-    const mine = withdrawn.flatMap((item) => {
-      const text = item.conversationId === front.id ? userText(item) : undefined;
-      return text === undefined ? [] : [{ id: item.id, text }];
-    });
+    // Who sent an input is what `onAbort` said, never how its text reads: the user may paste a notice into a message.
+    const mine = withdrawn.filter((item) => item.conversationId === front.id);
     // The front never gets them, so plugins that follow it drop them too.
     if (mine.length > 0)
       await front.commit(async (tx) => {
@@ -754,7 +743,7 @@ export class Front implements RootClient {
     const provider = await this.host.harness.snapshot(ProviderDoc, front.id, context);
     if (provider !== undefined) cleanupSessionResources(provider.sessionId);
     await this.continueQueued();
-    return mine.map(({ text }) => text);
+    return mine.map(inputText);
   }
 
   /** Start the front's next turn with what is queued while it is idle: a stop, or a crash after one, left it there. */
