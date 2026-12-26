@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   cleanupSessionResources,
   getSupportedThinkingLevels,
@@ -13,9 +13,14 @@ import {
   ProviderDoc,
   type Conversation,
   type ConversationId,
+  type ConversationView,
   type EntryId,
   type EntryRecord,
   type Harness,
+  type InboxItem as QueuedItem,
+  type SubmissionId,
+  type Observation,
+  type Observer,
   type Tx,
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
@@ -27,6 +32,7 @@ import type {
   ModelPick,
   QueueChange,
   RootClient,
+  Watched,
 } from "../api/client.ts";
 import { shortId } from "../api/ids.ts";
 import type { InputEvent, PluginCommandContext } from "../plugin.ts";
@@ -38,6 +44,7 @@ import {
   systemNoticeSummary,
   type WhenBusy,
 } from "../api/notices.ts";
+import { activeWatch, activeWindow, type ActiveWatch } from "./active-view.ts";
 import { attachedInput, storeAttachment, writeUpload, type ImageInput } from "./attachments.ts";
 import { GoalsDoc, GOALS_COMPACTION_FOCUS, type Goal } from "./agents/goals.ts";
 import { rootRecord, RootsDoc, type RootRecord } from "./agents/root-records.ts";
@@ -85,6 +92,7 @@ const FrontPicks = defineDoc<{ model: boolean; thinkingLevel: boolean }>({
   history: "latest",
   fork: "initial",
   initial: () => ({ model: false, thinkingLevel: false }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /**
@@ -98,6 +106,7 @@ const GoalsSeen = defineDoc<{ seeded: boolean; seen: Record<string, number> }>({
   history: "latest",
   fork: "initial",
   initial: () => ({ seeded: false, seen: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** A root's front agent: the root extensions and front instructions, then the front role. Inside any commit. */
@@ -180,6 +189,22 @@ export type FrontHost = {
 };
 
 /** One root's front and crew, in process: the core's `RootClient`. */
+/**
+ * A queued input's text when it is the user's own message (not a worker's, a root's or a system notice): what the
+ * editor gets back. A message with attachments comes back as its text and their note: sent again, it still names them.
+ */
+function userText(item: Exclude<QueuedItem, { mode: "write" }>): string | undefined {
+  const text =
+    typeof item.content === "string"
+      ? item.content
+      : item.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
+  return parseWorkerNotice(text) === undefined &&
+    parseRootNotice(text) === undefined &&
+    systemNoticeSummary(text) === undefined
+    ? text
+    : undefined;
+}
+
 export class Front implements RootClient {
   readonly id: string;
   private readonly host: FrontHost;
@@ -219,18 +244,28 @@ export class Front implements RootClient {
   }
 
   /** Read-only committed conversation state; showing it marks this root seen while it stays attached. */
-  async viewState(workerName?: string) {
-    const conversation = await this.target(workerName);
-    const state = await conversation.viewState(context);
-    const release = this.host.show((await this.conversation()).id);
-    const dispose = state.dispose.bind(state);
-    let disposed = false;
-    state.dispose = () => {
-      if (!disposed) release();
-      disposed = true;
-      dispose();
+  async viewState(workerName?: string): Promise<Watched<ConversationView>> {
+    const watch = await this.viewWatch(workerName);
+    const listeners = new Set<(value: ConversationView) => void>();
+    watch.start((value) => {
+      for (const listener of listeners) listener(value);
+    });
+    return {
+      get value() {
+        return watch.value;
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        queueMicrotask(() => {
+          if (listeners.has(listener)) listener(watch.value);
+        });
+        return () => listeners.delete(listener);
+      },
+      dispose() {
+        listeners.clear();
+        void watch.stop();
+      },
     };
-    return state;
   }
 
   async history(before: number, workerName?: string): Promise<HistoryPage> {
@@ -267,17 +302,52 @@ export class Front implements RootClient {
   }
 
   /** The same view as an exact-frame watch with its delta ops, for remote clients; marks the root seen while it runs. */
-  async viewWatch(workerName?: string) {
-    const watch = await (await this.target(workerName)).watch(context);
+  /**
+   * Attaches `observer` to the view of the front, or of one of its workers, through the window of its active context
+   * (clients show it with `activeView`). Showing it marks this root seen until it is detached.
+   */
+  async observeView(
+    workerName: string | undefined,
+    observer: Observer<ConversationView>,
+    context: Context,
+  ): Promise<Observation<ConversationView>> {
+    const conversation = await this.target(workerName);
+    const observation = await this.host.harness.observeConversation(
+      conversation.id,
+      observer,
+      context,
+      await activeWindow(conversation, context),
+    );
     const release = this.host.show((await this.conversation()).id);
-    const stop = watch.stop.bind(watch);
-    let stopped = false;
-    watch.stop = () => {
-      if (!stopped) release();
-      stopped = true;
-      return stop();
+    let detached = false;
+    return {
+      value: observation.value,
+      detach: () => {
+        if (!detached) release();
+        detached = true;
+        observation.detach();
+      },
     };
-    return watch;
+  }
+
+  async viewWatch(workerName?: string): Promise<ActiveWatch> {
+    const conversation = await this.target(workerName);
+    const watch = activeWatch(
+      await conversation.watch(context, await activeWindow(conversation, context)),
+    );
+    const release = this.host.show((await this.conversation()).id);
+    let stopped = false;
+    return {
+      get value() {
+        return watch.value;
+      },
+      start: (listener) => watch.start(listener),
+      stop: () => {
+        if (!stopped) release();
+        stopped = true;
+        return watch.stop();
+      },
+    };
   }
 
   /**
@@ -360,13 +430,14 @@ export class Front implements RootClient {
     await front.commit(async (tx) => {
       await tx.doc(ClientNoticesDoc, front.id);
     }, context);
-    const state = await this.host.harness.documentState(ClientNoticesDoc, front.id, context);
+    const state = await this.host.harness.watchDoc(ClientNoticesDoc, front.id, context);
     if (state === undefined) throw new Error("Client notices document is missing");
-    const unsubscribe = state.subscribe((value) => listener(value?.items ?? []));
-    return () => {
-      unsubscribe();
-      state.dispose();
-    };
+    // A watch hears only changes: the items as they are come first.
+    listener(state.value.items);
+    state.start(async (call) => {
+      if (call.kind === "value") listener(call.value.items);
+    });
+    return () => void state.stop();
   }
 
   /** The root's inbox: its front's messages with their labels, newest last, now and as they change. */
@@ -375,13 +446,14 @@ export class Front implements RootClient {
     await front.commit(async (tx) => {
       await tx.doc(InboxItemsDoc, front.id);
     }, context);
-    const state = await this.host.harness.documentState(InboxItemsDoc, front.id, context);
+    const state = await this.host.harness.watchDoc(InboxItemsDoc, front.id, context);
     if (state === undefined) throw new Error("Inbox document is missing");
-    const unsubscribe = state.subscribe((value) => listener(value?.items ?? []));
-    return () => {
-      unsubscribe();
-      state.dispose();
-    };
+    // A watch hears only changes: the items as they are come first.
+    listener(state.value.items);
+    state.start(async (call) => {
+      if (call.kind === "value") listener(call.value.items);
+    });
+    return () => void state.stop();
   }
 
   /**
@@ -670,22 +742,21 @@ export class Front implements RootClient {
    */
   async abort(): Promise<string[]> {
     const front = await this.conversation();
+    // The front never gets them, so plugins that follow it drop them too.
+    const drop = async (tx: Tx, ids: readonly SubmissionId[]) => {
+      for (const id of ids)
+        await this.host.extensions.plugin.front.change(
+          { submission: id, text: undefined, messages: [] },
+          tx,
+          front.id,
+        );
+    };
     const restored = await front.commit(async (tx) => {
       const inbox = await tx.doc(InboxDoc, front.id);
       const mine = inbox.items.flatMap((item) => {
         if (item.mode === "write") return [];
-        // A message with attachments comes back as its text and their note: sent again, it still names them.
-        const text =
-          typeof item.content === "string"
-            ? item.content
-            : item.content
-                .flatMap((part) => (part.type === "text" ? [part.text] : []))
-                .join("\n\n");
-        return parseWorkerNotice(text) === undefined &&
-          parseRootNotice(text) === undefined &&
-          systemNoticeSummary(text) === undefined
-          ? [{ id: item.id, text }]
-          : [];
+        const text = userText(item);
+        return text === undefined ? [] : [{ id: item.id, text }];
       });
       for (const { id } of mine) {
         tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
@@ -693,16 +764,30 @@ export class Front implements RootClient {
           inbox.items.findIndex((item) => item.id === id),
           1,
         );
-        // The front never gets it, so plugins that follow it drop it too.
-        await this.host.extensions.plugin.front.change(
-          { submission: id, text: undefined, messages: [] },
-          tx,
-          front.id,
-        );
       }
+      await drop(
+        tx,
+        mine.map(({ id }) => id),
+      );
       return mine.map((item) => item.text);
     }, context);
-    await front.abort(context);
+    // A message queued between that commit and the abort's is withdrawn by the abort: it comes back too.
+    const { withdrawn } = await front.abort(context);
+    const late = withdrawn.flatMap((item) => {
+      const text = item.conversationId === front.id ? userText(item) : undefined;
+      return text === undefined ? [] : [{ id: item.id, text }];
+    });
+    if (late.length > 0) {
+      await front.commit(
+        (tx) =>
+          drop(
+            tx,
+            late.map(({ id }) => id),
+          ),
+        context,
+      );
+      restored.push(...late.map(({ text }) => text));
+    }
     const provider = await this.host.harness.snapshot(ProviderDoc, front.id, context);
     if (provider !== undefined) cleanupSessionResources(provider.sessionId);
     return restored;

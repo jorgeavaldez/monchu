@@ -1,8 +1,8 @@
+import { Type } from "typebox";
 import {
   fauxAssistantMessage,
   fauxToolCall,
   getCurrentTools,
-  Type,
   type Message,
 } from "@earendil-works/pi-ai";
 import { defineTool, type Extension } from "@earendil-works/pi-durable";

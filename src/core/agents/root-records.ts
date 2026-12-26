@@ -22,6 +22,7 @@ export const RootsDoc = defineDoc<{ roots: RootRecord[] }>({
   version: 1,
   scope: "session",
   initial: () => ({ roots: [] }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 export function rootRecord(

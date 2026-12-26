@@ -21,13 +21,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
-import { isJsonValue, type JsonValue } from "@earendil-works/chord";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { TerminalCapabilities } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { join } from "node:path";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 
 export type ModelRole = {
   provider: string;
@@ -258,7 +258,7 @@ export type MonchuConfig = {
 
 const defaults: MonchuConfig = {
   front: { provider: "openai-codex", modelId: "gpt-6-luna", thinkingLevel: "low" },
-  worker: { provider: "openai-codex", modelId: "gpt-6.1-sol", thinkingLevel: "high" },
+  worker: { provider: "openai-codex", modelId: "gpt-6.2-sol", thinkingLevel: "high" },
   profiles: {},
   plugins: {},
   settings: {},

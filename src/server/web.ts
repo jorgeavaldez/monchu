@@ -228,7 +228,7 @@ export async function serveWeb(
         await auth.logout(token);
         // Signed out means its open sockets go too: their objects are disposed and their links close.
         for (const connection of token === undefined ? [] : (signedIn.get(token) ?? []))
-          await ingress.revoke(connection);
+          ingress.revoke(connection);
         if (token !== undefined) signedIn.delete(token);
         return send(response, 204, "", {
           "set-cookie": `monchu_session=; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=0`,

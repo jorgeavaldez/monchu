@@ -1,13 +1,31 @@
 /**
  * What a remote client may ask of the core, as Chord contracts: home-wide methods and state on `Session`, each root's on
- * `Root`, and a front's or worker's view on `Conversation`. Every object lives on the host named `core`. The core checks
- * every argument against these schemas; results and state come from the trusted core and are typed, not checked.
- * Adding a method, an optional argument or a field keeps the version; anything else bumps it.
+ * `Root`, and a front's or worker's view on `Conversation`. Every object lives on the core's host (`CoreHost`), which
+ * the server routes clients to. The core checks every argument against these schemas; results and state come from the
+ * trusted core and are typed, not checked. Any change of shape bumps a contract's version: Chord binds by version and
+ * fingerprint, so a client on another one fails `contract_mismatch` and reloads, unless the core keeps serving it through
+ * `accepts`.
  */
 import type { Api, AuthEvent, Model } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
-import { hostNamed, method, remote } from "@earendil-works/chord";
-import { Type } from "typebox";
+import {
+  arr,
+  bool,
+  hostKind,
+  int,
+  lit,
+  map,
+  method,
+  nul,
+  num,
+  obj,
+  oneOf,
+  opt,
+  remote,
+  str,
+  union,
+  type Schema,
+} from "@earendil-works/chord";
 import type { Goal } from "../core/agents/goals.ts";
 import type { InboxItem, InboxKind } from "../core/inbox.ts";
 import type { Settings } from "../core/config.ts";
@@ -108,39 +126,46 @@ export type LoginState = {
 
 type McpReport = { servers: McpServerReport[]; errors: string[] };
 
-/** A value from the trusted core: typed for the client, not checked. */
-const trusted = <T>() => Type.Unsafe<T>(Type.Unknown());
+/** The core's host, where every object of these contracts lives; the server routes clients there. */
+export const CoreHost = hostKind("monchu.core");
 
-const text = Type.String();
-const id = Type.String({ minLength: 1 });
-const count = Type.Integer({ minimum: 0 });
-const attachments = Type.Optional(
-  Type.Array(Type.Object({ id, name: text, size: count }), { maxItems: ATTACHMENTS_PER_MESSAGE }),
+/** The server's host, which relays clients to the core and serves `Server`. */
+export const ServerHost = hostKind("monchu.server");
+
+/** What revokes a principal: a client connection, whose login was revoked. The same on every host. */
+export type Revocation = { connection: string };
+
+export const revokedBy = (principal: Principal): Revocation[] =>
+  principal.kind === "client" ? [{ connection: principal.connection }] : [];
+
+/** A value from the trusted core: typed for the client, not checked (an empty schema accepts anything). */
+const trusted = <T>(): Schema<T> => ({});
+
+const text = str();
+const id = str({ min: 1 });
+const count = int({ min: 0 });
+const attachments = opt(
+  arr(obj({ id, name: text, size: count }), { max: ATTACHMENTS_PER_MESSAGE }),
 );
-const whenBusy = Type.Union([Type.Literal("steer"), Type.Literal("followUp")]);
-const role = Type.Union([Type.Literal("front"), Type.Literal("worker")]);
-const pick = Type.Union([
-  Type.Object({ model: Type.Object({ provider: text, modelId: text }) }),
-  Type.Object({
-    thinkingLevel: Type.Enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
-  }),
+const whenBusy = oneOf("steer", "followUp");
+const role = oneOf("front", "worker");
+const pick = union([
+  obj({ model: obj({ provider: text, modelId: text }) }),
+  obj({ thinkingLevel: oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max") }),
 ]);
-const queueChange = Type.Union([
-  Type.Object({ kind: Type.Literal("text"), text }),
-  Type.Object({ kind: Type.Literal("mode"), mode: whenBusy }),
-  Type.Object({ kind: Type.Literal("delete") }),
+const queueChange = union([
+  obj({ kind: lit("text"), text }),
+  obj({ kind: lit("mode"), mode: whenBusy }),
+  obj({ kind: lit("delete") }),
 ]);
-const logQuery = Type.Object({
-  limit: Type.Integer({ minimum: 1, maximum: 1000 }),
-  severity: Type.Optional(Type.Enum(["debug", "info", "warn", "error"])),
-  scope: Type.Optional(text),
+const logQuery = obj({
+  limit: int({ min: 1, max: 1000 }),
+  severity: opt(oneOf("debug", "info", "warn", "error")),
+  scope: opt(text),
 });
-const logAttributes = Type.Record(
-  Type.String(),
-  Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Null()]),
-);
+const logAttributes = map(union([str(), num(), bool(), nul()]));
 /** A worker of the root, or its front when left out. */
-const worker = Type.Optional(text);
+const worker = opt(text);
 
 const sessionState = {
   hello: trusted<Hello>(),
@@ -160,210 +185,180 @@ const sessionState = {
 };
 
 /** A secret as a person enters it. Values are plain strings, so a refusal never quotes one; the core checks the rest. */
-const secretFields = { name: text, site: Type.Optional(text), description: Type.Optional(text) };
-const secretInput = Type.Union([
-  Type.Object({ ...secretFields, kind: Type.Literal("value"), value: text }),
-  Type.Object({ ...secretFields, kind: Type.Literal("login"), username: text, password: text }),
+const secretInput = union([
+  obj({ name: text, site: opt(text), description: opt(text), kind: lit("value"), value: text }),
+  obj({
+    name: text,
+    site: opt(text),
+    description: opt(text),
+    kind: lit("login"),
+    username: text,
+    password: text,
+  }),
 ]);
 
-/** Only a person's login enters, replaces or deletes a secret: a service login has none of these. */
-const secretMethods = {
-  /** The value goes in and nothing comes back. */
-  setSecret: method(Type.Object({ input: secretInput })),
-  deleteSecret: method(Type.Object({ name: text })),
-  declineSecret: method(Type.Object({ name: text })),
-};
-
-const inboxKind = Type.Union([
-  Type.Literal("ask"),
-  Type.Literal("milestone"),
-  Type.Literal("update"),
-  Type.Literal("reply"),
-]);
-
-const sessionMethods = {
-  saveDraft: method(Type.Object({ text })),
-  takeDraft: method(Type.Object({ id: count }), trusted<string>()),
-  unpinMessage: method(Type.Object({ code: text })),
-  pushKey: method(undefined, trusted<string>()),
-  pushSubscribe: method(
-    Type.Object({
-      subscription: Type.Object({
-        endpoint: Type.String({ pattern: "^https://", maxLength: 2000 }),
-        p256dh: Type.String({ pattern: "^[A-Za-z0-9_-]{80,100}$" }),
-        auth: Type.String({ pattern: "^[A-Za-z0-9_-]{16,32}$" }),
-        origin: Type.String({ pattern: "^https?://", maxLength: 500 }),
-        kinds: Type.Array(inboxKind, { maxItems: 4, uniqueItems: true }),
-      }),
-    }),
-  ),
-  pushKinds: method(Type.Object({ endpoint: text }), trusted<InboxKind[] | null>()),
-  skillInput: method(Type.Object({ name: text, text }), trusted<string>()),
-  findRoot: method(Type.Object({ prefix: text }), trusted<string>()),
-  currentRoot: method(undefined, trusted<string>()),
-  createRoot: method(Type.Object({ requestId: text }), trusted<string>()),
-  renameRoot: method(Type.Object({ root: id, label: text })),
-  archiveRoot: method(Type.Object({ root: id, archived: Type.Boolean() })),
-  jobs: method(undefined, trusted<JobsState & { listing: string }>()),
-  controlJob: method(
-    Type.Object({
-      name: text,
-      action: Type.Union([Type.Literal("pause"), Type.Literal("resume"), Type.Literal("run_now")]),
-    }),
-    trusted<string>(),
-  ),
-  roleChoice: method(Type.Object({ role }), trusted<ModelChoice>()),
-  saveDefault: method(Type.Object({ role, pick })),
-  loginNeeds: method(undefined, trusted<LoginNeeds>()),
-  mcpServers: method(undefined, trusted<McpReport>()),
-  mcpLogout: method(Type.Object({ name: text }), trusted<string>()),
-  mcpSetEnabled: method(Type.Object({ name: text, enabled: Type.Boolean() }), trusted<string>()),
-  mcpReconnect: method(undefined, trusted<McpReport>()),
-  reload: method(undefined, trusted<string[]>()),
-  logs: method(Type.Object({ query: logQuery }), trusted<LogRecord[]>()),
-  record: method(
-    Type.Object({
-      scope: Type.Union([Type.Literal("tui"), Type.Literal("web")]),
-      body: text,
-      attributes: Type.Optional(logAttributes),
-    }),
-  ),
-  restart: method(),
-  /** Starts a provider login for this connection; resolves with its id in `logins`. */
-  login: method(
-    Type.Object({
-      provider: text,
-      auth: Type.Union([Type.Literal("oauth"), Type.Literal("api_key")]),
-    }),
-    trusted<string>(),
-  ),
-  /**
-   * Starts an MCP sign-in for this connection, as for `login`. `redirect` is a callback URL the client receives itself
-   * (the web client's own page) and answers the paste prompt with, in place of the core's loopback.
-   */
-  mcpLogin: method(Type.Object({ server: text, redirect: Type.Optional(text) }), trusted<string>()),
-  /**
-   * Takes a login an earlier connection of this client started into this one's `logins`: a dropped connection's
-   * logins wait a while for it, since a phone drops the page's socket whenever it goes away to fetch what is asked.
-   */
-  loginResume: method(Type.Object({ login: id })),
-  /** Answers a login's prompt; `null` declines it. */
-  loginAnswer: method(
-    Type.Object({ login: id, prompt: count, value: Type.Union([text, Type.Null()]) }),
-  ),
-  loginCancel: method(Type.Object({ login: id })),
-};
+const inboxKind = oneOf("ask", "milestone", "update", "reply");
+const inboxKinds: Schema<InboxKind[]> = { ...arr(inboxKind, { max: 4 }), uniqueItems: true };
 
 /**
- * The home: what every client shows from its first screen, and what is not one root's. A person's login gets `owner`;
- * a service login gets `service`, which can't `update` or touch secrets.
+ * The home: what every client shows from its first screen, and what is not one root's. A person's login is granted
+ * `owner`, which gives `update` and the secret methods; a service login is not, and has neither.
  */
 export const Session = remote("monchu.session", {
-  version: 3,
-  input: Type.Object({}),
-  host: hostNamed("core"),
-  variants: {
-    owner: {
-      state: sessionState,
-      methods: {
-        ...sessionMethods,
-        ...secretMethods,
-        update: method(Type.Object({ release: text })),
-      },
-    },
-    service: { state: sessionState, methods: sessionMethods },
+  version: 4,
+  params: {},
+  hostAddress: () => CoreHost(),
+  state: sessionState,
+  methods: {
+    saveDraft: method(obj({ text })),
+    takeDraft: method(obj({ id: count }), trusted<string>()),
+    unpinMessage: method(obj({ code: text })),
+    pushKey: method(undefined, trusted<string>()),
+    pushSubscribe: method(
+      obj({
+        subscription: obj({
+          endpoint: str({ pattern: "^https://", max: 2000 }),
+          p256dh: str({ pattern: "^[A-Za-z0-9_-]{80,100}$" }),
+          auth: str({ pattern: "^[A-Za-z0-9_-]{16,32}$" }),
+          origin: str({ pattern: "^https?://", max: 500 }),
+          kinds: inboxKinds,
+        }),
+      }),
+    ),
+    pushKinds: method(obj({ endpoint: text }), trusted<InboxKind[] | null>()),
+    skillInput: method(obj({ name: text, text }), trusted<string>()),
+    findRoot: method(obj({ prefix: text }), trusted<string>()),
+    currentRoot: method(undefined, trusted<string>()),
+    createRoot: method(obj({ requestId: text }), trusted<string>()),
+    renameRoot: method(obj({ root: id, label: text })),
+    archiveRoot: method(obj({ root: id, archived: bool() })),
+    jobs: method(undefined, trusted<JobsState & { listing: string }>()),
+    controlJob: method(
+      obj({ name: text, action: oneOf("pause", "resume", "run_now") }),
+      trusted<string>(),
+    ),
+    roleChoice: method(obj({ role }), trusted<ModelChoice>()),
+    saveDefault: method(obj({ role, pick })),
+    loginNeeds: method(undefined, trusted<LoginNeeds>()),
+    mcpServers: method(undefined, trusted<McpReport>()),
+    mcpLogout: method(obj({ name: text }), trusted<string>()),
+    mcpSetEnabled: method(obj({ name: text, enabled: bool() }), trusted<string>()),
+    mcpReconnect: method(undefined, trusted<McpReport>()),
+    reload: method(undefined, trusted<string[]>()),
+    logs: method(obj({ query: logQuery }), trusted<LogRecord[]>()),
+    record: method(obj({ scope: oneOf("tui", "web"), body: text, attributes: opt(logAttributes) })),
+    restart: method(),
+    /** Starts a provider login for this connection; resolves with its id in `logins`. */
+    login: method(obj({ provider: text, auth: oneOf("oauth", "api_key") }), trusted<string>()),
+    /**
+     * Starts an MCP sign-in for this connection, as for `login`. `redirect` is a callback URL the client receives itself
+     * (the web client's own page) and answers the paste prompt with, in place of the core's loopback.
+     */
+    mcpLogin: method(obj({ server: text, redirect: opt(text) }), trusted<string>()),
+    /**
+     * Takes a login an earlier connection of this client started into this one's `logins`: a dropped connection's
+     * logins wait a while for it, since a phone drops the page's socket whenever it goes away to fetch what is asked.
+     */
+    loginResume: method(obj({ login: id })),
+    /** Answers a login's prompt; `null` declines it. */
+    loginAnswer: method(obj({ login: id, prompt: count, value: union([text, nul()]) })),
+    loginCancel: method(obj({ login: id })),
+    /** The value goes in and nothing comes back. */
+    setSecret: method(obj({ input: secretInput })),
+    deleteSecret: method(obj({ name: text })),
+    declineSecret: method(obj({ name: text })),
+    update: method(obj({ release: text })),
+  },
+  ticks: {
+    /** A person's login: it may replace Monchu's code and enter, replace or delete a secret. */
+    owner: { gives: ["setSecret", "deleteSecret", "declineSecret", "update"] },
   },
 });
 
 /** One root's front and crew; methods with a `worker` act on that worker of the root. */
 export const Root = remote("monchu.root", {
-  version: 2,
-  input: Type.Object({ root: id }),
-  host: hostNamed("core"),
-  variants: {
-    owner: {
-      state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
-      methods: {
-        submit: method(Type.Object({ message: text, requestId: text, whenBusy, attachments })),
-        reply: method(Type.Object({ id, message: text, requestId: text, whenBusy, attachments })),
-        messageWorker: method(
-          Type.Object({ worker: text, message: text, requestId: text, whenBusy, attachments }),
-        ),
-        /** One chunk of a file the user attaches; the last (`done`) resolves with the stored attachment. */
-        upload: method(
-          Type.Object({
-            upload: Type.String({ pattern: UPLOAD_ID.source }),
-            name: text,
-            offset: count,
-            data: Type.String({ maxLength: Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4 }),
-            done: Type.Boolean(),
-          }),
-          trusted<Attachment | null>(),
-        ),
-        editQueued: method(
-          Type.Object({ worker, id: count, change: queueChange }),
-          trusted<boolean>(),
-        ),
-        abort: method(undefined, trusted<string[]>()),
-        stopWorker: method(Type.Object({ worker: text })),
-        closeWorker: method(Type.Object({ worker: text })),
-        reset: method(Type.Object({ handoff: Type.Optional(text) })),
-        compact: method(Type.Object({ instructions: Type.Optional(text) })),
-        changeDirectory: method(Type.Object({ path: text, worker }), trusted<string>()),
-        workers: method(undefined, trusted<WorkerSummary[]>()),
-        handOff: method(Type.Object({ worker: text, toRoot: text })),
-        goals: method(undefined, trusted<(Goal & { changed: boolean })[]>()),
-        seeGoal: method(Type.Object({ id: text, updatedAt: Type.Number() })),
-        statusLines: method(undefined, trusted<string[]>()),
-        history: method(Type.Object({ before: count, worker }), trusted<HistoryPage>()),
-        pinMessage: method(
-          Type.Object({ id: text, worker }),
-          trusted<{ pin: PinnedMessage; existed: boolean }>(),
-        ),
-        command: method(Type.Object({ name: text, text, worker }), trusted<string>()),
-        modelChoice: method(Type.Object({ worker }), trusted<ModelChoice>()),
-        pickModel: method(Type.Object({ pick, saveDefault: Type.Boolean(), worker })),
-      },
-    },
+  version: 3,
+  params: { root: id },
+  hostAddress: () => CoreHost(),
+  state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
+  methods: {
+    submit: method(obj({ message: text, requestId: text, whenBusy, attachments })),
+    reply: method(obj({ id, message: text, requestId: text, whenBusy, attachments })),
+    messageWorker: method(
+      obj({ worker: text, message: text, requestId: text, whenBusy, attachments }),
+    ),
+    /** One chunk of a file the user attaches; the last (`done`) resolves with the stored attachment. */
+    upload: method(
+      obj({
+        upload: str({ pattern: UPLOAD_ID.source }),
+        name: text,
+        offset: count,
+        data: str({ max: Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4 }),
+        done: bool(),
+      }),
+      trusted<Attachment | null>(),
+    ),
+    editQueued: method(obj({ worker, id: count, change: queueChange }), trusted<boolean>()),
+    abort: method(undefined, trusted<string[]>()),
+    stopWorker: method(obj({ worker: text })),
+    closeWorker: method(obj({ worker: text })),
+    reset: method(obj({ handoff: opt(text) })),
+    compact: method(obj({ instructions: opt(text) })),
+    changeDirectory: method(obj({ path: text, worker }), trusted<string>()),
+    workers: method(undefined, trusted<WorkerSummary[]>()),
+    handOff: method(obj({ worker: text, toRoot: text })),
+    goals: method(undefined, trusted<(Goal & { changed: boolean })[]>()),
+    seeGoal: method(obj({ id: text, updatedAt: num() })),
+    statusLines: method(undefined, trusted<string[]>()),
+    history: method(obj({ before: count, worker }), trusted<HistoryPage>()),
+    pinMessage: method(
+      obj({ id: text, worker }),
+      trusted<{ pin: PinnedMessage; existed: boolean }>(),
+    ),
+    command: method(obj({ name: text, text, worker }), trusted<string>()),
+    modelChoice: method(obj({ worker }), trusted<ModelChoice>()),
+    pickModel: method(obj({ pick, saveDefault: bool(), worker })),
   },
 });
 
 /**
- * The server: its state for every client, `stop` for a person, and for the core the restart it asks for. Lives in the
- * server process, which outlasts the core it runs.
+ * The server: its state for every client, `stop` and `web` for a person, and for the core the restart and the update
+ * it asks for. Lives in the server process, which outlasts the core it runs.
  */
 export const Server = remote("monchu.server", {
-  version: 1,
-  input: Type.Object({}),
-  host: hostNamed("server"),
-  variants: {
-    owner: {
-      state: { state: trusted<ServerStatus>() },
-      methods: {
-        stop: method(),
-        /** Serve the web client too, as `--web` asks of a running server; answers its URL. */
-        web: method(Type.Object({}), trusted<string>()),
-      },
-    },
-    viewer: { state: { state: trusted<ServerStatus>() } },
-    core: {
-      state: { state: trusted<ServerStatus>() },
-      methods: {
-        /** Close the core and start a new one; the server and its clients' sockets stay. */
-        replace: method(),
-        /** Close the core, install a release, and run it. */
-        update: method(
-          Type.Object({ plan: Type.Object({ release: text, url: text, prefix: text }) }),
-        ),
-      },
-    },
+  version: 2,
+  params: {},
+  hostAddress: () => ServerHost(),
+  state: { status: trusted<ServerStatus>() },
+  methods: {
+    stop: method(),
+    /** Serve the web client too, as `--web` asks of a running server; answers its URL. */
+    web: method(undefined, trusted<string>()),
+    /** Close the core and start a new one; the server and its clients' sockets stay. */
+    replace: method(),
+    /** Close the core, install a release, and run it. */
+    update: method(obj({ plan: obj({ release: text, url: text, prefix: text }) })),
+  },
+  ticks: {
+    person: { gives: ["stop", "web"] },
+    core: { gives: ["replace", "update"] },
   },
 });
 
-/** The committed view of a root's front, or of one of its workers. */
+/** The committed view of a root's front, or of one of its workers: `worker` names it, empty for the front. */
 export const Conversation = remote("monchu.conversation", {
+  version: 2,
+  params: { root: id, worker: str() },
+  hostAddress: () => CoreHost(),
+  state: { view: trusted<ConversationView>() },
+});
+
+/**
+ * Held by the server whenever it starts a core itself (`serve`, a crash's restart), not for a client: Chord's route takes
+ * a core's link only for a hold, and a core whose link nobody takes closes it, and itself, after the heartbeat.
+ */
+export const CoreLink = remote("monchu.core-link", {
   version: 1,
-  input: Type.Object({ root: id, worker }),
-  host: hostNamed("core"),
-  variants: { owner: { state: { view: trusted<ConversationView>() } } },
+  params: {},
+  hostAddress: () => CoreHost(),
 });

@@ -1,4 +1,4 @@
-import type { Host } from "@earendil-works/chord";
+import type { Host, PluginFacet } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   cleanupSessionResources,
@@ -34,7 +34,7 @@ import type {
   ModelPick,
   RootSummary,
 } from "../api/client.ts";
-import type { Principal } from "../api/contract.ts";
+import type { Principal, Revocation } from "../api/contract.ts";
 import { shortId } from "../api/ids.ts";
 import { parseRelease, type Release } from "../api/release.ts";
 import { systemNoticeText } from "../api/notices.ts";
@@ -64,12 +64,9 @@ import { Pusher, type PushSubscription } from "./push.ts";
 import { budgetNotice, HomeBudgetDoc, type BudgetLevel } from "./identity.ts";
 import { configuredRoles, defaultProviders, openModels } from "./models/index.ts";
 import type { McpSignInPrompt } from "./mcp/auth.ts";
-import {
-  createReloadControls,
-  Extensions,
-  RestartRequest,
-  type ReloadCoordinator,
-} from "./reload.ts";
+import { hostErrorText } from "./host-options.ts";
+import { steppedTimer } from "./timer.ts";
+import { createReloadControls, Extensions, RestartRequest } from "./reload.ts";
 import { newerEdge, planUpdate, VERSION, type UpdatePlan } from "./update.ts";
 import { skillMessage } from "./skills/index.ts";
 import { answerRequests, SecretsDoc, type SecretsState } from "./secrets/requests.ts";
@@ -199,28 +196,32 @@ export class Monchu implements Client {
       },
       context,
     );
-    this.stopTelemetry = harness.subscribeCommits((publication) => {
-      telemetry.observe(publication);
-      cap.observe(publication);
-      if (this.rootListeners.size > 0 && touchesRoots(publication)) this.refreshRoots();
-      for (const change of publication.changes)
-        // A reply with text joins its root's inbox, as does input carrying a plugin's ask.
-        if (
-          change.type === "entry" &&
-          (replyText(change.value) !== "" || change.value.kind === "pi.user")
-        )
-          this.inboxLater(change.value.conversationId, () =>
-            this.noteReplies(change.value.conversationId),
-          );
-        else if (
-          change.type === "document" &&
-          change.record.kind === InboxItemsDoc.definition.kind &&
-          change.conversationId !== undefined
-        ) {
-          const id = change.conversationId;
-          this.inboxLater(id, () => this.pushInbox(id));
-        }
+    const commits = harness.observeCommits({
+      end: () => {},
+      advance: (publication) => {
+        telemetry.observe(publication);
+        cap.observe(publication);
+        if (this.rootListeners.size > 0 && touchesRoots(publication)) this.refreshRoots();
+        for (const change of publication.changes)
+          // A reply with text joins its root's inbox, as does input carrying a plugin's ask.
+          if (
+            change.type === "entry" &&
+            (replyText(change.value) !== "" || change.value.kind === "pi.user")
+          )
+            this.inboxLater(change.value.conversationId, () =>
+              this.noteReplies(change.value.conversationId),
+            );
+          else if (
+            change.type === "document" &&
+            change.record.kind === InboxItemsDoc.definition.kind &&
+            change.conversationId !== undefined
+          ) {
+            const id = change.conversationId;
+            this.inboxLater(id, () => this.pushInbox(id));
+          }
+      },
     });
+    this.stopTelemetry = () => commits.detach();
   }
 
   /**
@@ -294,7 +295,7 @@ export class Monchu implements Client {
           tellFront: (summary, text) => tellFront(summary, text),
           onError: (error) =>
             log.write("warn", "core.chord", "background failure", {
-              reason: error instanceof Error ? error.message : String(error),
+              reason: hostErrorText(error),
             }),
           vault,
           safe: options.safe ?? false,
@@ -309,7 +310,8 @@ export class Monchu implements Client {
           registry: extensions.registry,
           settings: harnessSettings(extensions),
           env: ({ cwd }) => envs.get(cwd ?? home, loaded.settings.shellPath),
-          onReport: (error) =>
+          setTimer: steppedTimer,
+          onReport: ({ error }) =>
             reports.report(error instanceof Error ? error.message : String(error)),
         },
         context,
@@ -326,6 +328,20 @@ export class Monchu implements Client {
         return state.roots.map((root) => root.id);
       }, context);
       for (const id of roots) await selectAll(harness, id, loaded);
+      // A scheduled job whose runner ended (a fault) would never run again: it gets a new runner. Never in the way of
+      // opening.
+      await harness
+        .commit((tx) => loaded.reviveJobs(tx), context)
+        .then(
+          (revived) => {
+            if (revived.length > 0)
+              log.write("warn", "core.jobs", "runners started again", { jobs: revived.join(", ") });
+          },
+          (error: unknown) =>
+            log.write("warn", "core.jobs", "runners not checked", {
+              reason: error instanceof Error ? error.message : String(error),
+            }),
+        );
       phase("root");
       const backend = new Monchu(
         home,
@@ -344,7 +360,7 @@ export class Monchu implements Client {
       tellFront = (summary, text) => backend.tellFront(summary, text);
       // A failed storage call closes the Session for good, and every later call rejects: say why, once.
       void harness.closed.then((end) => {
-        if (end.reason !== "failed") return;
+        if (end.kind !== "failed") return;
         const cause = end.error instanceof Error ? end.error.message : String(end.error);
         reports.report(
           `Monchu's store failed and closed (${cause}). Nothing more is saved until Monchu restarts: use /restart`,
@@ -499,18 +515,20 @@ export class Monchu implements Client {
   }
 
   /** The core's Chord host, which loads the facets `/reload` swaps. */
-  get host(): Host<Principal> {
+  get host(): Host<Principal, Revocation> {
     return this.extensions.host;
   }
 
-  /** Load facets on the core's host, such as the wire's; every later reload swaps them too. */
-  loadFacets(modules: readonly string[]): Promise<void> {
-    return this.extensions.loadFacets(modules);
-  }
-
-  /** Reload through the server this core runs under; see `Extensions.coordinate`. */
-  coordinateReloads(coordinator: ReloadCoordinator): () => void {
-    return this.extensions.coordinate(coordinator);
+  /**
+   * Load the core host's facets, once: `base` as it is, and `modules` anew at every reload, whose new code `probe` checks
+   * serves before the reload keeps it.
+   */
+  loadFacets(
+    base: PluginFacet<Principal>,
+    modules: readonly URL[],
+    probe?: () => Promise<void>,
+  ): Promise<void> {
+    return this.extensions.loadFacets(base, modules, probe);
   }
 
   /** Successful reload notifications; callers re-read the single settings owner. */
@@ -819,17 +837,18 @@ export class Monchu implements Client {
     await this.harness.commit(async (tx) => {
       await tx.doc(SecretsDoc);
     }, context);
-    const doc = await this.harness.documentState(SecretsDoc, context);
+    const doc = await this.harness.watchDoc(SecretsDoc, context);
     if (doc === undefined) throw new Error("Secrets document is missing");
     let secrets = await this.vault.list();
     const pending = (value: typeof doc.value) =>
-      (value?.requests ?? []).map(({ waiting: _waiting, ...request }) => ({ ...request }));
-    // A subscription hears only changes: the requests pending now come first.
+      value.requests.map(({ waiting: _waiting, ...request }) => ({ ...request }));
+    // A watch hears only changes: the requests pending now come first.
     let requests: SecretsState["requests"] = pending(doc.value);
     const emit = () => listener({ secrets, requests });
     emit();
-    const stopDoc = doc.subscribe((value) => {
-      requests = pending(value);
+    doc.start(async (call) => {
+      if (call.kind !== "value") return;
+      requests = pending(call.value);
       emit();
     });
     const stopVault = this.vault.onChange((next) => {
@@ -838,8 +857,7 @@ export class Monchu implements Client {
     });
     return () => {
       stopVault();
-      stopDoc();
-      doc.dispose();
+      void doc.stop();
     };
   }
 
@@ -868,16 +886,14 @@ export class Monchu implements Client {
     await this.harness.commit(async (tx) => {
       await tx.doc(DraftsDoc);
     }, context);
-    const doc = await this.harness.documentState(DraftsDoc, context);
+    const doc = await this.harness.watchDoc(DraftsDoc, context);
     if (doc === undefined) throw new Error("Drafts document is missing");
-    // A subscription hears only changes: the drafts as they are come first.
-    const emit = (value: DraftsState | null) => listener(value ?? { drafts: [], next: 1 });
-    emit(doc.value);
-    const stop = doc.subscribe(emit);
-    return () => {
-      stop();
-      doc.dispose();
-    };
+    // A watch hears only changes: the drafts as they are come first.
+    listener(doc.value);
+    doc.start(async (call) => {
+      if (call.kind === "value") listener(call.value);
+    });
+    return () => void doc.stop();
   }
 
   saveDraft(text: string): Promise<void> {
@@ -893,15 +909,13 @@ export class Monchu implements Client {
     await this.harness.commit(async (tx) => {
       await tx.doc(PinsDoc);
     }, context);
-    const doc = await this.harness.documentState(PinsDoc, context);
+    const doc = await this.harness.watchDoc(PinsDoc, context);
     if (doc === undefined) throw new Error("Pins document is missing");
-    const emit = (value: PinsState | null) => listener(value ?? { items: [] });
-    emit(doc.value);
-    const stop = doc.subscribe(emit);
-    return () => {
-      stop();
-      doc.dispose();
-    };
+    listener(doc.value);
+    doc.start(async (call) => {
+      if (call.kind === "value") listener(call.value);
+    });
+    return () => void doc.stop();
   }
 
   unpinMessage(code: string): Promise<void> {
@@ -932,16 +946,13 @@ export class Monchu implements Client {
     await this.harness.commit(async (tx) => {
       await tx.doc(JobsDoc);
     }, context);
-    const state = await this.harness.documentState(JobsDoc, context);
+    const state = await this.harness.watchDoc(JobsDoc, context);
     if (state === undefined) throw new Error("Jobs document is missing");
-    const emit = (value: JobsState | null) =>
-      listener(value ?? { jobs: [], events: [], nextEvent: 1 });
-    emit(state.value);
-    const unsubscribe = state.subscribe(emit);
-    return () => {
-      unsubscribe();
-      state.dispose();
-    };
+    listener(state.value);
+    state.start(async (call) => {
+      if (call.kind === "value") listener(call.value);
+    });
+    return () => void state.stop();
   }
 
   async watchJobEvents(
@@ -952,20 +963,22 @@ export class Monchu implements Client {
     await this.harness.commit(async (tx) => {
       await tx.doc(JobsDoc);
     }, context);
-    const state = await this.harness.documentState(JobsDoc, context);
+    const state = await this.harness.watchDoc(JobsDoc, context);
     if (state === undefined) throw new Error("Jobs document is missing");
     let seen = after;
-    const unsubscribe = state.subscribe((value) => {
-      const fresh = (value?.events ?? []).filter((event) => event.id > seen);
+    const hear = (events: readonly JobEvent[]) => {
+      const fresh = events.filter((event) => event.id > seen);
       const last = fresh.at(-1);
       if (last === undefined) return;
       seen = last.id;
       listener(fresh);
-    });
-    return () => {
-      unsubscribe();
-      state.dispose();
     };
+    // A watch hears only changes: the events stored already come first.
+    hear(state.value.events);
+    state.start(async (call) => {
+      if (call.kind === "value") hear(call.value.events);
+    });
+    return () => void state.stop();
   }
 
   /** Picks come from the terminal: refuse unknown models and levels before anything is written. */

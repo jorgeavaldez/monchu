@@ -1,8 +1,9 @@
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { StringEnum } from "../string-enum.ts";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Type } from "typebox";
 
 const LIMIT = 4000;
 const file = StringEnum(["user", "memory"] as const, {

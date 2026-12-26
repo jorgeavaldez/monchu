@@ -3,7 +3,7 @@
  * in one client is there to restore in every other client of this device. Restoring takes a draft out.
  */
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 
 export type Draft = { id: number; text: string; at: number };
 export type DraftsState = { drafts: Draft[]; next: number };

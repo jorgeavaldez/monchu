@@ -1,7 +1,9 @@
+import { nul, sleep } from "@earendil-works/chord";
 import { withCancel, type Context } from "@earendil-works/chord/context";
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { StringEnum } from "./string-enum.ts";
 import {
   defineExtension,
+  defineSignal,
   defineTask,
   defineTool,
   type ConversationId,
@@ -39,6 +41,7 @@ import {
   type JobTarget,
   type JobWorker,
 } from "./job-records.ts";
+import { Type } from "typebox";
 
 /**
  * After a worker was handed from `fromId` to `toId`, its jobs follow it: they wake it under its new parent, and every
@@ -171,14 +174,24 @@ const ENDED_KEPT_MS = 24 * 60 * 60_000;
  */
 const CLOCK_STEP_MS = 60_000;
 
+/** Wakes a runner asleep until its slot: a control of its job delivers it. */
+const JobWake = defineSignal({ name: "monchu.job-wake", version: 1, schema: nul() });
+
+/**
+ * The key a runner sleeps on until its slot: its job's controls so far and the slot. A key is used once: a control
+ * delivers it, then counts itself, and a slot that comes expires it, so the next sleep waits on a new key either way. A
+ * control made before a sleep is seen by the commit that decides to sleep.
+ */
+const wakeKey = (job: Job) => `${job.controls ?? 0}:${job.nextAt ?? 0}`;
+
 /** Sleep until the wall clock reaches `until`, at most one step late after the device wakes. */
 async function sleepUntil(
-  runtime: { now(): number; sleep(until: number, context: Context): Promise<void> },
+  runtime: { now(): number },
   until: number,
   context: Context,
 ): Promise<void> {
   while (runtime.now() < until)
-    await runtime.sleep(Math.min(until, runtime.now() + CLOCK_STEP_MS), context);
+    await sleep(Math.min(until - runtime.now(), CLOCK_STEP_MS), context);
 }
 
 type RunOutcome = { ok: true; output: string } | { ok: false; error: string };
@@ -513,29 +526,13 @@ export function createJobs(
           job.nextAt = nextAt;
           return { status: "running", checkpoint: { phase: "wait", nextAt } };
         }, context),
-      wait: async (task, runtime, context) => {
-        const { nextAt } = task.state.checkpoint;
-        const watch = await runtime.watchDoc(JobsDoc, context);
-        const sleep = withCancel(context);
-        // Wake at the slot, or as soon as the job is paused, deleted, handed over, or asked to run now.
-        const changed = (value: Readonly<JobsState> | null) => {
-          const job = value === null ? undefined : served(value, task.input.name, task.id);
-          return job === undefined || job.runNow === true;
-        };
-        try {
-          if (watch === undefined || !changed(watch.value)) {
-            const woken = new Promise<void>((resolve) => {
-              watch?.start(async (value) => {
-                if (changed(value)) resolve();
-              });
-            });
-            await Promise.race([sleepUntil(runtime, nextAt, sleep.context), woken]);
-          }
-        } finally {
-          sleep.cancel();
-          await watch?.stop();
-        }
-        await runtime.commit(async (tx) => {
+      // Asleep until the slot, holding no invocation, so a restart or a crash meanwhile costs the runner nothing; a
+      // control (pause, run now, delete) wakes it at once.
+      wait: (task, runtime, context) =>
+        runtime.commit(async (tx) => {
+          const { nextAt } = task.state.checkpoint;
+          // Woken by its slot: due, even on a clock that stepped back since (its key can't be slept on again).
+          const slot = task.state.wake?.reason === "expired";
           const state = await tx.doc(JobsDoc);
           const job = served(state, task.input.name, task.id);
           if (job === undefined)
@@ -548,14 +545,19 @@ export function createJobs(
               checkpoint: { phase: "run", at: now, key: `manual:${now}`, manual: true },
             };
           }
-          if (now < nextAt) return { status: "running", checkpoint: { phase: "wait", nextAt } };
+          if (now < nextAt && !slot)
+            return {
+              status: "sleeping",
+              until: nextAt,
+              signals: [JobWake.key(wakeKey(job))],
+              checkpoint: { phase: "wait", nextAt },
+            };
           // A slot missed while Monchu was closed runs once now; the next one counts from now.
           return {
             status: "running",
             checkpoint: { phase: "run", at: now, key: slotKey(nextAt), manual: false },
           };
-        }, context);
-      },
+        }, context),
       run: async (task, runtime, context) => {
         const { at, key, manual } = task.state.checkpoint;
         const job = served(
@@ -713,7 +715,9 @@ export function createJobs(
         };
         const watch = await runtime.watchDoc(JobsDoc, context);
         check(watch?.value ?? null);
-        watch?.start(async (value) => check(value));
+        watch?.start(async (call) => {
+          if (call.kind === "value") check(call.value);
+        });
         if (job.timeout !== undefined)
           sleepUntil(runtime, job.createdAt + job.timeout * 60_000, run.context).then(
             () => halt("timed out"),
@@ -850,6 +854,11 @@ export function createJobs(
     const at = Date.now();
     if (job.type === "bg" && action !== "kill" && action !== "delete")
       throw new Error(`${action} is not for bg jobs; use output, kill or delete`);
+    // A scheduled runner asleep until its slot wakes to see this; first, as a signal reads its task.
+    if (job.type !== "bg" && job.status === "active") {
+      await tx.signal(job.taskId, JobWake, wakeKey(job), null);
+      job.controls = (job.controls ?? 0) + 1;
+    }
     switch (action) {
       case "kill":
         if (job.type !== "bg") throw new Error(`${name} is not a bg job; use pause or delete`);
@@ -1068,7 +1077,31 @@ export function createJobs(
   /** The client's way to pause, resume or run a job now. */
   const controlJob = async (tx: Tx, name: string, action: JobControl) =>
     (await control(tx, name, action)).text;
-  return { extension, controlJob };
+
+  /**
+   * Start a runner again for each active scheduled job whose runner ended without it (a fault): such a job would
+   * otherwise stay listed as active and never run. Returns their names.
+   */
+  const reviveJobs = async (tx: Tx): Promise<string[]> => {
+    const state = await tx.doc(JobsDoc);
+    // Every read first: a commit reads no task after its first write.
+    const ended: Job[] = [];
+    for (const job of state.jobs) {
+      if (job.status !== "active" || job.type === "bg") continue;
+      const record = await tx.task(job.taskId);
+      if (record === undefined || record.state.status === "terminal") ended.push(job);
+    }
+    for (const job of ended) {
+      job.taskId = await startRunner(tx, job);
+      addEvent(state, job, {
+        at: Date.now(),
+        kind: "resumed",
+        text: "its runner had ended: started again",
+      });
+    }
+    return ended.map((job) => job.name);
+  };
+  return { extension, controlJob, reviveJobs };
 }
 
 /**

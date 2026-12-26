@@ -4,7 +4,7 @@
  * kind and the goal it belongs to. Clients filter the stream by them and push the kinds a person asks for; `/reply`
  * replies to one by id. Items are kept in the front's own `monchu.inbox` document, so compaction and `/new` keep them.
  */
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { StringEnum } from "./string-enum.ts";
 import {
   defineDoc,
   defineExtension,
@@ -19,6 +19,7 @@ import {
 import { shortId } from "../api/ids.ts";
 import { GoalsDoc } from "./agents/goals.ts";
 import { rootRecord, RootsDoc } from "./agents/root-records.ts";
+import { Type } from "typebox";
 
 const INBOX_KINDS = ["ask", "milestone", "update", "reply"] as const;
 /**
@@ -88,6 +89,7 @@ export const InboxItemsDoc = defineDoc<{
   history: "latest",
   fork: "initial",
   initial: () => ({ items: [] }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** A reply's text, its parts joined; empty for one with none, such as a bare tool call. */

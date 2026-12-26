@@ -1,18 +1,14 @@
 /**
- * Monchu's Durable extensions as a Chord facet, so `/reload` swaps them with Chord's reload: Chord's loader imports a
- * fresh copy of this module and of everything under `src/core/` it imports, the build runs while the reload prepares
- * (a failure there leaves the running build), and the commit publishes the new build through `Builds`, where the core
- * installs it into Durable's registry. Running Durable phases keep the definitions they started with.
+ * Monchu's Durable extensions, built from this copy of the code: `/reload` imports a fresh copy of this module and of
+ * everything under `src/core/` it imports (`loader.ts`) and builds again (a failure there leaves the running build), and
+ * the core installs the new build into Durable's registry. Running Durable phases keep the definitions they started
+ * with.
  */
-import { defineFacet, local } from "@earendil-works/chord";
-import { randomInt } from "node:crypto";
-import { Type } from "typebox";
-import type { Principal } from "../api/contract.ts";
 import { Goals } from "./agents/goals.ts";
 import { createMemory } from "./agents/memory.ts";
 import { Roots } from "./agents/roots.ts";
 import { createWorkerTools } from "./agents/workers.ts";
-import { BUILD, BuildHost, Builds, RELOAD_TOOLS, type Build, type BuildInputs } from "./build.ts";
+import { RELOAD_TOOLS, type Build, type BuildInputs } from "./build.ts";
 import { cacheWindowMs, contextCapPercent } from "./config.ts";
 import { createContext } from "./context.ts";
 import { createHomeCheck } from "./home-check.ts";
@@ -28,7 +24,7 @@ import { createPluginSections, reservedTasks } from "./plugins.ts";
 import { createToolSearch, groupExtensionName } from "./tools/tool-search.ts";
 
 /** Build every extension from this copy of the code, reading config, skills and MCP listings anew. */
-async function build(inputs: BuildInputs): Promise<Build> {
+export async function build(inputs: BuildInputs): Promise<Build> {
   const config = inputs.config();
   const loaded = await inputs.plugins.load(config);
   const context = createContext(inputs.home, config.settings, loaded.skills);
@@ -116,6 +112,7 @@ async function build(inputs: BuildInputs): Promise<Build> {
     config,
     plugins,
     controlJob: jobsNow.controlJob,
+    reviveJobs: jobsNow.reviveJobs,
     owned: [
       ...[...plugins.bundled, ...plugins.attached].map((extension) => extension.name),
       ...plugins.groups.map(groupExtensionName),
@@ -129,38 +126,3 @@ async function build(inputs: BuildInputs): Promise<Build> {
     ],
   };
 }
-
-/** The one object that holds the build. */
-const Extensions = local("monchu.extensions", {
-  version: 1,
-  input: Type.Object({}),
-  members: {},
-});
-
-/** Each copy of this module builds again: a resource whose version changed opens anew while the reload prepares. */
-const COPY = randomInt(2 ** 47);
-
-/** Loaded by URL on the core's host (see `reload.ts`). */
-export default defineFacet<Principal>(
-  (api) => {
-    api.serve(
-      Extensions,
-      (_input, _principal, self) => {
-        const host = self.get(BuildHost, {});
-        const built = self.resource("build", {
-          version: COPY,
-          deps: [host],
-          open: () => {
-            const inputs = host.inputs;
-            if (inputs === undefined) throw new Error("Monchu's build inputs are not open");
-            return build(inputs);
-          },
-        });
-        self.register(Builds, { [BUILD]: built });
-        return {};
-      },
-      { lifetime: "host" },
-    );
-  },
-  { uses: [BuildHost] },
-);

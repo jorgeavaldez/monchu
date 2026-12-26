@@ -1,5 +1,3 @@
-import type { Context } from "@earendil-works/chord";
-import { Type } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   defineExtension,
@@ -20,6 +18,8 @@ import { moveJobs } from "../jobs.ts";
 import { GoalsDoc } from "./goals.ts";
 import { findRoot, rootRecord, RootsDoc, type RootRecord } from "./root-records.ts";
 import { listWorkers, moveWorker, WorkersDoc } from "./workers.ts";
+import type { Context } from "@earendil-works/chord/context";
+import { Type } from "typebox";
 
 const LABEL_LENGTH = 60;
 

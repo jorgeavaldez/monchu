@@ -25,6 +25,7 @@ import {
   setup,
   waitFor,
   writePng,
+  viewState,
 } from "./support.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -112,7 +113,7 @@ describe("attachments", () => {
     } finally {
       await attached?.close();
       await server.close();
-      await host.close();
+      await host.close(context);
       await backend.close();
     }
   }, 60_000);
@@ -191,7 +192,7 @@ describe("attachments", () => {
       ui.ui.renderNow();
       return (await screen.flushAndGetViewport()).join("\n");
     };
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     try {
       ui.apply(state.value);
       ui.start();

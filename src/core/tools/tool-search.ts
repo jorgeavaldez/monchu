@@ -23,8 +23,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
-import type { Context } from "@earendil-works/chord";
-import { Type } from "@earendil-works/pi-ai";
 import {
   AgentDoc,
   defineExtension,
@@ -36,6 +34,8 @@ import {
   type ToolRegistration,
   type Tx,
 } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import { Type } from "typebox";
 
 /** Extensions named with this prefix are tool groups: installed, but offered only once `tool_search` loads them. */
 const GROUP_PREFIX = "monchu.group.";

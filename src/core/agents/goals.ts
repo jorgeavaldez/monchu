@@ -1,5 +1,6 @@
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { StringEnum } from "../string-enum.ts";
 import { defineDoc, defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { Type } from "typebox";
 
 export type Goal = {
   id: string;
@@ -32,6 +33,7 @@ export const GoalsDoc = defineDoc<{ goals: Goal[] }>({
   history: "latest",
   fork: "current",
   initial: () => ({ goals: [] }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** Asks a summary to keep what the goals section refers to. */

@@ -3,7 +3,6 @@
  * hooks, and `ctx.ui` as lines and statuses on a root's clients. Guards fail closed, as in Pi: a `tool_call` handler that
  * throws blocks the call, and a `tool_result` handler that throws withholds the result.
  */
-import { isJsonValue, type Context } from "@earendil-works/chord";
 import {
   CompactionTask,
   defineDoc,
@@ -27,6 +26,8 @@ import type {
   PluginUI,
 } from "../plugin.ts";
 import { rootOf } from "./agents/workers.ts";
+import { isJsonValue } from "@earendil-works/chord/json";
+import type { Context } from "@earendil-works/chord/context";
 
 /**
  * What plugins show a root's clients: lines once each, newest last, and status lines by key, shown when a client opens
@@ -43,6 +44,7 @@ export const ClientNoticesDoc = defineDoc<{
   history: "latest",
   fork: "initial",
   initial: () => ({ next: 1, items: [], status: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** Post a line to a root's clients, inside a commit. */
@@ -303,7 +305,7 @@ export function durableHooks(
                     handler({ type: "agent_before_settle", message }, contextOf(api, ctx, ui)),
                   );
                   if (decision !== "failed" && decision?.continue === true)
-                    return { continue: decision.message ?? "Continue." };
+                    return { kind: "continue" as const, continue: decision.message ?? "Continue." };
                 }
                 return undefined;
               },
@@ -330,8 +332,9 @@ export function durableHooks(
               ),
             );
             if (decision === "failed" || decision === undefined) continue;
-            if (decision.cancel === true) return { decline: true };
-            if (decision.compaction !== undefined) return { summary: decision.compaction.summary };
+            if (decision.cancel === true) return { kind: "decline" as const };
+            if (decision.compaction !== undefined)
+              return { kind: "summary" as const, summary: decision.compaction.summary };
           }
           return undefined;
         },

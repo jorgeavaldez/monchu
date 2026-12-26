@@ -6,16 +6,14 @@
  * what is Monchu's own (Durable tasks, queue changes, the crew, secrets) says so. See `docs/plugins.md`.
  *
  * Plugins import this module, `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, `@earendil-works/chord` and
- * `typebox` from Monchu's own copies, never from a copy of their own.
+ * `typebox` from Monchu's own copies, never from a copy of their own. Tool schemas are TypeBox (`Type`, `StringEnum`).
  */
-import type { Context, JsonValue } from "@earendil-works/chord";
 import type {
   AssistantMessage,
   ImageContent,
   Message,
   Models,
   Provider,
-  Static,
   TextContent,
   Usage,
 } from "@earendil-works/pi-ai";
@@ -32,8 +30,12 @@ import type {
   ToolExecutionApi,
   Tx,
 } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import type { Static } from "typebox";
 
-export { Type } from "@earendil-works/pi-ai";
+export { Type } from "typebox";
+export { StringEnum } from "./core/string-enum.ts";
 export { defineDoc, defineTask } from "@earendil-works/pi-durable";
 export type {
   AnyTask,
@@ -47,9 +49,10 @@ export type {
 
 /**
  * The plugin API's version, as `PluginApi.apiVersion`. It grows when the API changes shape, so a plugin can refuse an
- * older Monchu with a clear message instead of failing on a missing member.
+ * older Monchu with a clear message instead of failing on a missing member. 3: Pi 1.12 (Durable's tagged watch calls
+ * and hook results, `defineDoc` asking for `checkpointWhen`, TypeBox from `typebox` or here, `StringEnum` here).
  */
-export const PLUGIN_API_VERSION = 2;
+export const PLUGIN_API_VERSION = 3;
 
 /**
  * How the model reaches a tool, as Pi's `exposure`. Monchu's default is `deferred`, not Pi's `direct`, so adding or

@@ -1,12 +1,9 @@
 /**
- * What the extensions facet (`extensions.ts`) and the process that loads it share: the host object that hands the
- * facet what outlives a reload, and the registry its builds are published through. Only types and contracts, so the
- * facet's fresh copies and the core's own agree without pulling the facet's code into the core.
+ * What `extensions.ts` and the process that loads it share: what a build reads and what it makes. Only types, so the
+ * fresh copies a reload imports and the core's own agree without pulling the build's code into the core.
  */
-import { defineRegistry, local, opaque, type Resource } from "@earendil-works/chord";
 import type { MutableModels } from "@earendil-works/pi-ai";
 import type { Extension, Tx } from "@earendil-works/pi-durable";
-import { Type } from "typebox";
 import type { MonchuConfig, ModelRole, Settings } from "./config.ts";
 import type { HomeCheck } from "./home-check.ts";
 import type { JobControl } from "./job-records.ts";
@@ -62,6 +59,8 @@ export type Build = {
   config: MonchuConfig;
   /** A client's pause, resume or run now of a job, in a commit; what happened in a line. */
   controlJob: (tx: Tx, name: string, action: JobControl) => Promise<string>;
+  /** Start a runner again for each active scheduled job whose runner ended without it; their names. */
+  reviveJobs: (tx: Tx) => Promise<string[]>;
   /** What the plugins added; their extensions and groups are also in `extensions`. */
   plugins: PluginBuild;
   /** Names of the installed extensions the plugins own, which a later build without them uninstalls. */
@@ -71,15 +70,3 @@ export type Build = {
 
 /** Tools of the reload controls, installed by the backend outside the build: no plugin may take their names. */
 export const RELOAD_TOOLS = ["reload_extensions", "request_restart"];
-
-/** Served by the core for the facet: the build inputs. */
-export const BuildHost = local("monchu.build-host", {
-  version: 1,
-  input: Type.Object({}),
-  members: { inputs: opaque<BuildInputs>("monchu.build-inputs@1") },
-});
-
-/** The build of each code version, under `BUILD`; a reload's commit swaps it in with the code that made it. */
-export const Builds = defineRegistry<Resource<Build>>("monchu.builds", { conflict: "error" });
-
-export const BUILD = "extensions";

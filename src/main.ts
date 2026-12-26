@@ -153,10 +153,14 @@ try {
       // A running server serves the web client too once `--web` asks it.
       if (attached.started === false && web) {
         const { Server } = await import("./api/contract.ts");
-        const server = await attached.client.host.get(Server, {}).catch(() => undefined);
+        const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+        const server = await attached.client.host
+          .get(Server, {}, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
         try {
-          if (server?.variant !== "owner") throw new Error("the running server can't start it");
-          notes.push(`web · ${await server.web({})}`);
+          const start = server?.web;
+          if (start === undefined) throw new Error("the running server can't start it");
+          notes.push(`web · ${await start(BACKGROUND_CONTEXT)}`);
         } catch (error) {
           notes.push(`web is off: ${error instanceof Error ? error.message : String(error)}`);
         } finally {

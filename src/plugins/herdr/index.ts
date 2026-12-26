@@ -1,9 +1,9 @@
 // The bundled herdr plugin. Ported from the `herdr` tool and its SSH transport in the user's Pi extensions (herdr-tool.ts, shared/transport.ts).
-import { isJsonValue } from "@earendil-works/chord";
-import { Type, type Static, type TSchema } from "@earendil-works/pi-ai";
 import { spawn } from "node:child_process";
 import { Check, Clean } from "typebox/value";
 import { definePlugin, defineTool } from "../../plugin.ts";
+import { isJsonValue } from "@earendil-works/chord/json";
+import { Type, type Static, type TSchema } from "typebox";
 
 const strict = { additionalProperties: false };
 const workspaceId = Type.String({ pattern: "^w[A-Za-z0-9]+$" });

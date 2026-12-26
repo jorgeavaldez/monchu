@@ -1,4 +1,3 @@
-import type { Context } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
@@ -13,6 +12,7 @@ import { GOALS_COMPACTION_FOCUS } from "./agents/goals.ts";
 import { rootRecord, RootsDoc } from "./agents/root-records.ts";
 import { WorkersDoc } from "./agents/workers.ts";
 import type { PluginCommandEntry } from "./plugins.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 /**
  * Whether the cap compacts on its own on this device, as `/autocompact` set it: everywhere (`all`), and for single
@@ -23,6 +23,7 @@ const AutoCompactDoc = defineDoc<{ all?: boolean; conversations: Record<string, 
   version: 1,
   scope: "session",
   initial: () => ({ conversations: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** Whether the cap compacts conversation `id` on its own. */

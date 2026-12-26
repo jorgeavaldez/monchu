@@ -1,11 +1,9 @@
-import type { Context, JsonValue } from "@earendil-works/chord";
 import {
   cleanupSessionResources,
   getSupportedThinkingLevels,
   type Models,
-  StringEnum,
-  Type,
 } from "@earendil-works/pi-ai";
+import { StringEnum } from "../string-enum.ts";
 import {
   AgentDoc,
   AssistantEntry,
@@ -32,6 +30,10 @@ import { thinkingLevels, type ModelRole, type WorkerProfile } from "../config.ts
 import { isWorker, JobsDoc, targetsOf, type Job, type JobWorker } from "../job-records.ts";
 import { preloadGroups, unloadGroups } from "../tools/tool-search.ts";
 import { resolveDirectory } from "../workdir.ts";
+import { sleep } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import { Type } from "typebox";
 
 type WorkerRecords = {
   workers: {
@@ -74,6 +76,7 @@ const HandoffsDoc = defineDoc<{ parents: Record<string, ConversationId> }>({
   version: 1,
   scope: "session",
   initial: () => ({ parents: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /** The conversation a worker reports to: its owner, or the root it was handed to. `undefined` for a root. */
@@ -419,6 +422,7 @@ const WorkerUpdatesDoc = defineDoc<{ queued: string[] }>({
   history: "latest",
   fork: "initial",
   initial: () => ({ queued: [] }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /**
@@ -741,7 +745,7 @@ function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent)
             // Finish once the parent's transcript holds the report, not after its answer: the worker is idle meanwhile.
             let record = await submission.status(context);
             while (record.status === "queued") {
-              await runtime.sleep(runtime.now() + 250, context);
+              await sleep(250, context);
               const idle = (await runtime.snapshot(LiveDoc, parentId, context))?.run === undefined;
               record = await submission.status(context);
               // An aborted run ends without placing input queued during its abort; withdraw it and post again.
@@ -1059,7 +1063,7 @@ type ModelChoice = {
 const modelChoice = {
   profile: Type.Optional(Type.String({ minLength: 1 })),
   model: Type.Optional(
-    Type.String({ minLength: 1, description: "provider/modelId, e.g. openai-codex/gpt-6.1-sol" }),
+    Type.String({ minLength: 1, description: "provider/modelId, e.g. openai-codex/gpt-6.2-sol" }),
   ),
   thinking: Type.Optional(StringEnum(thinkingLevels)),
 };

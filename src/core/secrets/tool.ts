@@ -3,9 +3,6 @@
  * secrets a command names as environment variables; tools take `{{secret:NAME}}` placeholders resolved when they run;
  * and every tool result, with shells' live output, has stored values replaced by `[secret NAME]`.
  */
-import type { Context } from "@earendil-works/chord";
-import { isJsonValue, type JsonValue } from "@earendil-works/chord";
-import { Type } from "@earendil-works/pi-ai";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -32,6 +29,10 @@ import {
   type SecretInfo,
   type Vault,
 } from "./vault.ts";
+import type { Context } from "@earendil-works/chord/context";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
+import { Type } from "typebox";
+import { isPark } from "../tools/park.ts";
 
 /** `$NAME` and `${NAME}` in a shell command. */
 const SHELL_REFERENCE = /\$\{?([A-Z][A-Z0-9_]*)\}?/g;
@@ -124,7 +125,8 @@ export function redacting<P extends TSchema>(
       };
       try {
         // A concurrent delete clears the vault, but this running call may still emit the old value.
-        return redactResult(await tool.execute(args, wrapped, context), known);
+        const returned = await tool.execute(args, wrapped, context);
+        return isPark(returned) ? returned : redactResult(returned, known);
       } finally {
         const rest = stream.end();
         if (rest !== "") api.output(rest);

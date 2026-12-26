@@ -29,7 +29,7 @@ Settings never go in a plugin's code, so a synced plugin can run everywhere whil
 
 ## Versions
 
-`monchu.apiVersion` is the plugin API this Monchu has (`PLUGIN_API_VERSION` in `monchu/plugin`, 2 now). A plugin synced to devices that update at different times says which versions it works with in `package.json`, `"monchu": { "api": 2 }` or `[1, 2]`, and a Monchu without one of them skips it with a warning instead of loading code that would fail. A plugin that supports several checks `apiVersion` itself; Monchus from before version 2 have none.
+`monchu.apiVersion` is the plugin API this Monchu has (`PLUGIN_API_VERSION` in `monchu/plugin`, 3 now: version 3 runs on Pi 1.12, whose Durable gives watch listeners tagged calls, takes tagged hook results and asks every `defineDoc` for its `checkpointWhen`; pi-ai no longer exports TypeBox, so take `Type` and `StringEnum` from `monchu/plugin`). A plugin synced to devices that update at different times says which versions it works with in `package.json`, `"monchu": { "api": 3 }` or `[2, 3]`, and a Monchu without one of them skips it with a warning instead of loading code that would fail. A plugin that supports several checks `apiVersion` itself; Monchus from before version 2 have none.
 
 ## Writing one
 

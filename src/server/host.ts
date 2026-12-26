@@ -1,110 +1,116 @@
 /**
- * Monchu's Chord hosts. The core's host serves the backend to the facets as `Core` and loads them. The server's host
- * is what clients connect to: it relays their references to the core through a route that starts the core when one
- * is needed, and serves `Server`. Connections come in through `socket.ts` and `web.ts`, which stamp each one's
- * principal and hand its socket to an `Ingress`.
+ * Monchu's Chord hosts. The core's host serves the backend through the wire's facet. The server's host is what clients
+ * connect to: it relays their references to the core through a route that starts the core when one is needed, and
+ * serves `Server`. Connections come in through `socket.ts` and `web.ts`, which stamp each one's principal and hand its
+ * socket to an `Ingress`.
  */
 import {
-  ChordError,
+  allow,
+  constant,
   createHost,
-  hostNamed,
-  method,
-  remote,
+  defineFacet,
+  TellingLink,
   webSocketLink,
   type Host,
+  type HostError,
   type Link,
+  type Watchable,
   type WebSocketLike,
 } from "@earendil-works/chord";
-import { Type } from "typebox";
-import { principalKey, Server, type Principal, type ServerStatus } from "../api/contract.ts";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import {
+  CoreHost,
+  CoreLink,
+  Root,
+  Server,
+  Session,
+  ServerHost,
+  type Principal,
+  type Revocation,
+  type ServerStatus,
+} from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
+import { HOST_OPTIONS, hostErrorText } from "../core/host-options.ts";
 import type { UpdatePlan } from "../core/update.ts";
 import type { Log } from "../telemetry/log.ts";
-import { Core } from "./core.ts";
+import { coreFacet } from "./core.ts";
 
-export type CoreHost = Host<Principal>;
+export type CoreHost = Host<Principal, Revocation>;
 
-/**
- * Reloads of the core's code, which only the core asks for: the server runs them, so the core and the server move to
- * the new code version together (a child that reloads alone runs ahead of its parent). Not part of `Server`, so a core
- * newer than its server still restarts.
- */
-export const Reloads = remote("monchu.reloads", {
-  version: 1,
-  input: Type.Object({}),
-  host: hostNamed("server"),
-  variants: {
-    core: {
-      methods: {
-        /** Reload these facet modules on the core. */
-        reload: method(Type.Object({ modules: Type.Array(Type.String({ minLength: 1 })) })),
-      },
-    },
-  },
-});
-
-/**
- * The server and its core are processes on one machine, and the IPC channel says when either goes. A phone that froze
- * both for longer than Chord's 45 second ping timeout would otherwise close their link when they wake, leaving a
- * running core no client can reach.
- */
-const LOCAL_PING_TIMEOUT = Number.POSITIVE_INFINITY;
+const context = BACKGROUND_CONTEXT;
 
 const failures = (log: Log) => (error: unknown) =>
   log.write("warn", "server.chord", "background failure", {
     reason: error instanceof Error ? error.message : String(error),
   });
 
+const hostFailures = (log: Log) => (error: HostError) =>
+  log.write("warn", "server.chord", "background failure", { reason: hostErrorText(error) });
+
 /**
- * Serve a running backend on its core host: the wire's facet, and `Core` for it. The backend closes the host when it
- * closes. `upstream` is the link to the server when the core runs as its child.
+ * Serve a running backend on its core host: the core's own facet and the wire's. The backend closes the host when it
+ * closes. `upstream` is the link to the server when the core runs as its child, connected before the facets load.
  */
 export async function openCoreHost(backend: Monchu, upstream?: Link): Promise<CoreHost> {
   const host = backend.host;
   if (upstream !== undefined)
-    host.connect(upstream, { principal: { kind: "server" }, pingTimeout: LOCAL_PING_TIMEOUT });
-  host.serve(
-    Core,
-    (_input, _principal, self) => ({
-      monchu: self.expose(self.resource("monchu", { version: 1, open: () => backend })),
-      parked: self.expose(self.resource("parked", { version: 1, open: () => new Map() })),
-    }),
-    { lifetime: "host" },
+    host.connect(upstream, { principal: { kind: "server" }, trusted: true }, context);
+  // By URL, so each reload imports a fresh copy: TypeScript from source, JavaScript once built.
+  await backend.loadFacets(
+    coreFacet(backend),
+    [new URL(`./session.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url)],
+    () => probe(host, backend),
   );
-  // By URL, so Chord's loader can import a fresh copy at each reload: TypeScript from source, JavaScript once built.
-  await backend.loadFacets([
-    new URL(`./session.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url).href,
-  ]);
   return host;
 }
 
-/** Calls one client may have running at once: far above what a person does, low enough to bound a runaway page. */
-const MAX_CALLS = 64;
+/** How long a reload's new wire code has to serve its first objects. */
+const PROBE_MS = 10_000;
+
+/**
+ * A reload's check of the wire's new code: what every client opens first (the session, the current root) goes live on
+ * it. Objects of the core's own, released at once; the views, which mark a root seen, are left out.
+ */
+async function probe(host: CoreHost, backend: Monchu): Promise<void> {
+  const within = withAbortSignal(AbortSignal.timeout(PROBE_MS), context);
+  const options = { readyTimeout: PROBE_MS };
+  const root = await backend.currentRoot();
+  const session = await host.get(Session, {}, within, options);
+  try {
+    (await host.get(Root, { root }, within, options)).release();
+  } finally {
+    session.release();
+  }
+}
 
 /** Where authenticated client sockets go: the host that serves them, which counts them. */
 export type Ingress = {
-  /** Serve one socket, every request on it acting as `principal`; resolves when it closes. */
-  accept(socket: WebSocketLike, principal: Principal): Promise<string>;
+  /** Serve one socket, every request on it acting as `principal`; resolves when it closes, with which side closed it. */
+  accept(socket: WebSocketLike, principal: Principal): Promise<"client" | "server">;
   /** Close a client connection and dispose what it opened, as when its login is revoked. */
-  revoke(connection: string): Promise<void>;
+  revoke(connection: string): void;
 };
 
-/**
- * Accept one client socket on `host`. Large payloads go out deflated, and the client may not send packed frames (a
- * small message could inflate to anything).
- */
-function acceptOn(host: Host<Principal>, socket: WebSocketLike, principal: Principal) {
-  const link = webSocketLink(socket, { compress: true, acceptPacked: false });
-  const closed = new Promise<string>((done) => link.onClose(done));
-  host.accept(link, { principal, kind: "client", maxCalls: MAX_CALLS });
-  return closed;
+/** Accept one client socket on `host`; resolves once it closes, with which side closed it. */
+function acceptOn(
+  host: CoreHost,
+  socket: WebSocketLike,
+  principal: Principal,
+): Promise<"client" | "server"> {
+  const closed = Promise.withResolvers<"client" | "server">();
+  const link = new TellingLink(webSocketLink(socket), {
+    linkLost: () => closed.resolve("server"),
+    linkClosed: () => closed.resolve("client"),
+  });
+  host.accept(link, { principal }, context);
+  return closed.promise;
 }
 
 /** Clients straight onto a host: the core's own, in tests and when nothing sits between them. */
-export function ingress(host: Host<Principal>): Ingress {
+export function ingress(host: CoreHost): Ingress {
   return {
     accept: (socket, principal) => acceptOn(host, socket, principal),
-    revoke: (connection) => host.invalidatePrincipal({ kind: "client", connection }),
+    revoke: (connection) => host.revoke({ connection }, context),
   };
 }
 
@@ -121,9 +127,11 @@ export type CoreProcess = {
 };
 
 export type ServerHost = {
-  readonly host: Host<Principal>;
+  readonly host: CoreHost;
   /** Start the core now, as `serve` does, rather than when a client first needs it. */
   startCore(): Promise<void>;
+  /** Start no core any more, for anyone: the server stops. Call it before stopping the core. */
+  retire(): void;
   readonly ingress: Ingress;
   readonly status: ServerStatus;
   /** Hears each change of `status`. */
@@ -131,11 +139,17 @@ export type ServerHost = {
   close(): Promise<void>;
 };
 
+/** How long a core whose link closed has to exit on its own before the server replaces it. */
+const LINK_GRACE_MS = 2000;
+
+/** A core's link as the server tracks it: whether it closed, which a new core's link never is. */
+type Tracked = { readonly link: Link; closed: boolean };
+
 /**
  * The server's host over a core process. `stop` is what a person's `monchu stop` asks for: the caller stops the core
  * and exits. `web` serves the web client, once, when a person asks for it.
  */
-export function openServerHost(
+export async function openServerHost(
   core: CoreProcess,
   options: {
     mode: ServerStatus["mode"];
@@ -144,15 +158,30 @@ export function openServerHost(
     update(plan: UpdatePlan): void;
     web: { readonly url: string | null; start(): Promise<string> };
   },
-): ServerHost {
-  const host = createHost<Principal>({
-    name: "server",
-    self: { kind: "server" },
-    principalKey,
-    onError: failures(options.log),
+): Promise<ServerHost> {
+  const host: CoreHost = createHost<Principal, Revocation>({
+    ...HOST_OPTIONS,
+    address: ServerHost(),
+    principal: { kind: "server" },
+    onError: hostFailures(options.log),
   });
-  // Each new core is admitted as soon as it runs, before a client needs it: an unanswered link times out.
-  const admitted = new WeakSet<Link>();
+  /** Each core's link, wrapped once: the route sets its one close listener, and this one says it closed. */
+  const tracked = new WeakMap<Link, Tracked>();
+  const track = (link: Link): Tracked => {
+    let entry = tracked.get(link);
+    if (entry === undefined) {
+      const created: Tracked = {
+        link: new TellingLink(link, {
+          linkLost: () => (created.closed = true),
+          linkClosed: () => (created.closed = true),
+        }),
+        closed: false,
+      };
+      entry = created;
+      tracked.set(link, entry);
+    }
+    return entry;
+  };
   let replacing: Promise<void> | undefined;
   /**
    * After a start fails, the next waits: 2 s, doubling to a minute while it keeps failing. Every client asks for the core
@@ -167,7 +196,7 @@ export function openServerHost(
     try {
       const link = await core.start();
       failed = undefined;
-      return link;
+      return track(link);
     } catch (error) {
       const wait = Math.min((failed?.wait ?? 1000) * 2, 60_000);
       const reason = error instanceof Error ? error.message : String(error);
@@ -175,10 +204,24 @@ export function openServerHost(
       throw error;
     }
   };
-  const reach = async () => {
-    let link = await start();
-    if (link.closed) {
-      // A closed link never opens again, and the core behind it runs on: only a new core answers clients.
+  /** Resolves once the running core's process is gone, or after `ms`: a core's link closes as its process exits. */
+  const exited = async (ms: number) => {
+    for (const deadline = Date.now() + ms; Date.now() < deadline;)
+      if (core.status.state === "running") await new Promise((resolve) => setTimeout(resolve, 50));
+      else return;
+  };
+  let retired = false;
+  const reach = async (): Promise<Link> => {
+    if (retired) throw new Error("Monchu's server is stopping");
+    let current = await start();
+    // A core that crashed closes its link first: its exit, which says it crashed, comes a moment later.
+    if (current.closed) {
+      await exited(LINK_GRACE_MS);
+      current = await start();
+    }
+    if (current.closed) {
+      // A closed link never opens again, and a core that outlived it (it closed its end, or froze past the heartbeat)
+      // answers no one: only a new core answers clients.
       replacing ??= (async () => {
         options.log.write("warn", "server.process", "core link lost", {
           pid: core.status.pid ?? -1,
@@ -186,25 +229,19 @@ export function openServerHost(
         await core.replace();
       })().finally(() => (replacing = undefined));
       await replacing;
-      link = await start();
+      current = await start();
     }
-    if (!admitted.has(link)) {
-      admitted.add(link);
-      host.accept(link, {
-        principal: { kind: "core" },
-        kind: "host",
-        name: "core",
-        pingTimeout: LOCAL_PING_TIMEOUT,
-      });
-    }
-    return link;
+    return current.link;
   };
   // Only what connected through a socket, and the server itself, reach the core: never a forwarded principal.
-  host.route("core", {
-    authorize: (principal) => principal.kind !== "core",
-    resolve: reach,
-    principal: () => ({ kind: "core" }),
-  });
+  const route = host.route(
+    CoreHost,
+    {
+      authorize: (principal) => principal.kind !== "core",
+      resolve: async () => ({ link: await reach(), principal: { kind: "core" }, trusted: true }),
+    },
+    context,
+  );
   let clients = 0;
   const listeners = new Set<(status: ServerStatus) => void>();
   const status = (): ServerStatus => ({
@@ -219,60 +256,89 @@ export function openServerHost(
     for (const listener of listeners) listener(now);
   };
   core.onStatus(changed);
-  host.serve(Server, (_input, principal, self) => {
-    const source = self.resource("status", {
-      version: 1,
-      open: () => {
-        let stop = () => {};
-        return {
-          subscribe(listener: (value: ServerStatus) => void) {
-            listeners.add(listener);
-            listener(status());
-            stop = () => listeners.delete(listener);
-            return stop;
-          },
-          stop: () => stop(),
-        };
+  const later = (work: () => unknown) => void setTimeout(work, 0);
+  await host.load(
+    [
+      {
+        name: "monchu.server",
+        facet: defineFacet<Principal>((api) => {
+          api.serve(
+            Server,
+            (_params, _principal, _admitted, self) => {
+              const current: Watchable<ServerStatus> = self.follow<ServerStatus>(
+                async (observer, frame) => {
+                  const listener = (value: ServerStatus) =>
+                    observer.advance(
+                      { kind: "value", value, ops: [["r", value]], retired: false },
+                      frame,
+                    );
+                  listeners.add(listener);
+                  return { value: status(), detach: () => listeners.delete(listener) };
+                },
+              );
+              return {
+                status: current,
+                stop: async () => {
+                  later(() => options.stop());
+                  return null;
+                },
+                web: async () => {
+                  const url = await options.web.start();
+                  changed();
+                  return url;
+                },
+                // Answered first: the core that asks is the one that goes.
+                replace: async () => {
+                  later(
+                    () =>
+                      void core
+                        .replace()
+                        .then(() => route.retry(CoreHost()))
+                        .catch(failures(options.log)),
+                  );
+                  return null;
+                },
+                update: async ({ plan }) => {
+                  later(() => options.update(plan));
+                  return null;
+                },
+              };
+            },
+            {
+              admit: (_params, principal) =>
+                constant(
+                  allow(
+                    principal.kind === "core"
+                      ? { granted: ["core"] }
+                      : principal.kind === "client" && !principal.person
+                        ? {}
+                        : { granted: ["person"] },
+                  ),
+                ),
+            },
+          );
+        }),
       },
-      close: (value) => value.stop(),
-    });
-    const state = self.state("status", Type.Unsafe<ServerStatus>(Type.Unknown()), status());
-    self.on("status", source, (value, ctx) => state.replace(ctx, value, { diff: true }));
-    if (principal.kind === "core")
-      return {
-        variant: "core",
-        state,
-        // Answered first: the core that asks is the one that goes.
-        replace: () =>
-          void setTimeout(() => void core.replace().then(reach).catch(failures(options.log)), 0),
-        update: ({ plan }) => void setTimeout(() => options.update(plan), 0),
-      };
-    if (principal.kind === "client" && !principal.person) return { variant: "viewer", state };
-    return {
-      variant: "owner",
-      state,
-      stop: () => void setTimeout(() => options.stop(), 0),
-      web: async () => {
-        const url = await options.web.start();
-        changed();
-        return url;
-      },
-    };
-  });
-  host.serve(Reloads, (_input, principal) => {
-    if (principal.kind !== "core")
-      throw new ChordError("forbidden", "Only the core reloads its code");
-    return {
-      variant: "core",
-      reload: async ({ modules }) => {
-        await host.reload([], { remote: { core: modules } });
-      },
-    };
-  });
+    ],
+    context,
+  );
+  /**
+   * The server's own hold on the core, made once it starts a core itself rather than for a client: the route takes a
+   * core's link only for a hold, and a core whose link nobody takes times out of it.
+   */
+  let link: { release(): void } | undefined;
   return {
     host,
+    retire: () => {
+      retired = true;
+      link?.release();
+      link = undefined;
+    },
     startCore: async () => {
+      link ??= host.hold(CoreLink, {}, context);
       await reach();
+      // Holds that found no core while it was down wait on the route: they try again now.
+      route.retry(CoreHost());
     },
     ingress: {
       accept: async (socket, principal) => {
@@ -285,7 +351,7 @@ export function openServerHost(
           changed();
         }
       },
-      revoke: (connection) => host.invalidatePrincipal({ kind: "client", connection }),
+      revoke: (connection) => host.revoke({ connection }, context),
     },
     get status() {
       return status();
@@ -294,6 +360,10 @@ export function openServerHost(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    close: () => host.close(),
+    close: () => {
+      retired = true;
+      link?.release();
+      return host.close(context);
+    },
   };
 }

@@ -5,7 +5,7 @@ import {
   type Extension,
   type Task,
 } from "@earendil-works/pi-durable";
-import { defineRegistry } from "@earendil-works/chord";
+import { defineFacet, defineRegistry, local } from "@earendil-works/chord";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -56,9 +56,9 @@ type VersionedModule = {
 /** Real edited ESM file: every import defines fresh doc/task tokens of the same kind/name/version. */
 function source(version: string, gated = false) {
   return `
-    import { Type } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
+    import { Type } from ${JSON.stringify(import.meta.resolve("typebox"))};
     import { defineDoc, defineExtension, defineTask, defineTool } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
-    export const Doc = defineDoc({ kind: "test.reload", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ value: "initial" }) });
+    export const Doc = defineDoc({ kind: "test.reload", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ value: "initial" }), checkpointWhen: () => false });
     const gate = Promise.withResolvers();
     const start = Promise.withResolvers();
     export const started = start.promise;
@@ -301,48 +301,74 @@ describe("in-process reload", () => {
         `export const value: string = ${JSON.stringify(text)};`,
       );
     await version("v1");
-    // A facet beside the extensions: its object fails to build once `broken` exists.
+    // A facet beside the extensions: its setup fails once `broken` exists, and its object fails as it opens, after its
+    // reload committed, on the value v4.
     await writeFile(
       join(directory, "facet.mjs"),
       `
       import { defineFacet, defineRegistry, local } from ${JSON.stringify(import.meta.resolve("@earendil-works/chord"))};
-      import { Type } from ${JSON.stringify(import.meta.resolve("typebox"))};
       import { existsSync } from "node:fs";
       import { value } from "./value.ts";
-      const Probe = local("test.probe", { version: 1, input: Type.Object({}), members: {} });
-      const Values = defineRegistry("test.values");
-      export default defineFacet((api) => api.serve(Probe, (_input, _principal, self) => {
+      const Values = defineRegistry("test.values", { version: 1 });
+      const Probe = local("test.probe", { version: 1, params: {}, members: {} });
+      export default defineFacet((host, self) => {
         if (existsSync(${JSON.stringify(flag)})) throw new Error("broken probe");
-        self.register(Values, { value });
-        return {};
-      }, { lifetime: "host" }));
+        host.serve(Values, { compose: (table) => table[0]?.value });
+        self.contribute(Values, value);
+        host.serve(Probe, (_params, self) => {
+          self.open(async () => {
+            if (value === "v4") throw new Error("broken open");
+            return value;
+          }, () => {});
+          return {};
+        });
+      });
       `,
     );
-    const values = extensions.host.registry(defineRegistry<string>("test.values"));
+    // As the wire's facets are checked: the object goes live on the new code.
+    const Probe = local("test.probe", { version: 1, params: {}, members: {} });
+    const probe = async () =>
+      (await extensions.host.get(Probe, {}, context, { readyTimeout: 1000 })).release();
     try {
-      await extensions.loadFacets([pathToFileURL(join(directory, "facet.mjs")).href]);
-      expect(values.get("value")).toBe("v1");
+      await extensions.loadFacets(
+        { name: "test.base", facet: defineFacet(() => {}) },
+        [pathToFileURL(join(directory, "facet.mjs"))],
+        probe,
+      );
+      const values = await extensions.host.registry(
+        defineRegistry<string, string | undefined>("test.values", { version: 1 }),
+        context,
+      );
+      expect(values.value).toBe("v1");
       await version("v2");
       expect(await extensions.reload()).toEqual(["extensions", "facet"]);
-      expect(values.get("value")).toBe("v2");
+      expect(values.value).toBe("v2");
 
       const installed = extensions.registry.snapshot();
       const skills = extensions.skills;
       // A typo fails the reload and says where.
       await writeFile(join(directory, "value.ts"), "export const value: string = ;");
       await expect(extensions.reload()).rejects.toThrow(/value\.ts:1: Expression expected/);
-      expect(values.get("value")).toBe("v2");
+      expect(values.value).toBe("v2");
       await version("v3");
       await writeFile(flag, "");
       await expect(extensions.reload()).rejects.toThrow("broken probe");
-      expect(values.get("value")).toBe("v2");
+      expect(values.value).toBe("v2");
       expect(extensions.registry.snapshot()).toBe(installed);
       expect(extensions.skills).toBe(skills);
 
       await rm(flag);
       await extensions.reload();
-      expect(values.get("value")).toBe("v3");
+      expect(values.value).toBe("v3");
       expect(extensions.skills).not.toBe(skills);
+
+      // New code whose object fails as it opens goes back to the code that served, and installs nothing.
+      const served = extensions.registry.snapshot();
+      await version("v4");
+      await expect(extensions.reload()).rejects.toThrow(/fails to serve.*broken open/);
+      expect(values.value).toBe("v3");
+      expect(extensions.registry.snapshot()).toBe(served);
+      await probe();
     } finally {
       await extensions.close();
     }

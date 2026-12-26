@@ -5,7 +5,6 @@
  * close once no client has been connected for `IDLE_MS`, then exits, unless it serves the web client: a phone drops a
  * page's socket whenever it puts the page away, and a page can't start a server again.
  */
-import { processLock } from "@earendil-works/chord/node";
 import { loadWebConfig } from "../core/config.ts";
 import {
   install,
@@ -16,6 +15,7 @@ import {
 } from "../core/update.ts";
 import { Log } from "../telemetry/log.ts";
 import { openServerHost } from "./host.ts";
+import { takeLock } from "./manager.ts";
 import { forkedCore, lockName } from "./process.ts";
 import { serveSocket, socketPath } from "./socket.ts";
 
@@ -39,7 +39,7 @@ export async function runServer(options: {
   say(line: string): void;
 }): Promise<ServerEnd> {
   const { home } = options;
-  const unlock = await processLock(lockName(home, "server")).catch(() => {
+  const unlock = await takeLock(lockName(home, "server")).catch(() => {
     throw new Error(`another Monchu server runs for ${home}`);
   });
   const log = new Log(home);
@@ -126,7 +126,7 @@ export async function runServer(options: {
         : `warning · update failed: ${installed.reason}; still on ${VERSION}\n${installed.tail.join("\n")}`,
     });
   };
-  const server = openServerHost(
+  const server = await openServerHost(
     {
       ...core,
       get status() {
@@ -185,9 +185,10 @@ export async function runServer(options: {
     return end;
   } finally {
     for (const timer of restarts) clearTimeout(timer);
-    // Clients first, so none starts the core again; then the core closes gracefully.
+    // Clients first, so none starts the core again, nor the server itself; then the core closes gracefully.
     await site?.close().catch(() => {});
     for (const close of closers.toReversed()) await close().catch(() => {});
+    server.retire();
     await core.stop().catch(() => {});
     await server.close();
     await log.flushed();

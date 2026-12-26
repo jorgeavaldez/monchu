@@ -1,6 +1,4 @@
-import { isJsonValue, type JsonValue } from "@earendil-works/chord";
 import { withAbortSignal } from "@earendil-works/chord/context";
-import { Type } from "@earendil-works/pi-ai";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import {
   CodemodeSandbox,
@@ -15,6 +13,7 @@ import {
   defineTool,
   ToolTask,
   type Agent,
+  type HookApi,
   type ToolDiagnostic,
   type ToolExecutionApi,
   type ToolExecutionResult,
@@ -22,7 +21,10 @@ import {
   type ToolHooks,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { isPark } from "./park.ts";
 import { isScriptExtension, rankDocuments, toolDocument } from "./tool-search.ts";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
+import { Type } from "typebox";
 
 const NAME = "codemode";
 
@@ -34,6 +36,7 @@ const CodemodeStore = defineDoc<{ values: Record<string, JsonValue> }>({
   history: "latest",
   fork: "current",
   initial: () => ({ values: {} }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 function isJsonObject(value: unknown): value is Record<string, JsonValue> {
@@ -65,6 +68,30 @@ function toolHooks(agent: Agent): Partial<ToolHooks>[] {
       registration.task === ToolTask.definition.name ? [registration.handlers] : [],
     ),
   );
+}
+
+/**
+ * The API nested calls' hooks get: this call's, as Durable's own nested calls give theirs. A tool call has no reader of
+ * the transcript, so `entry` and `entries` are refused; no hook Monchu runs reads them.
+ */
+function nestedHookApi(api: ToolExecutionApi): HookApi {
+  const refused = () =>
+    Promise.reject(new Error("Transcript reads are not available to code mode's nested calls"));
+  return {
+    taskId: api.taskId,
+    conversationId: api.conversationId,
+    get models() {
+      return api.models;
+    },
+    agent: (context) => api.agent(context),
+    memo: api.memo.bind(api),
+    readSignal: (token, key, context) => api.readSignal(token, key, context),
+    now: () => api.now(),
+    snapshot: api.snapshot.bind(api),
+    snapshotAsOf: api.snapshotAsOf.bind(api),
+    entry: refused,
+    entries: refused,
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -163,6 +190,7 @@ export const Codemode = defineExtension({
           .filter((tool) => !offered.has(tool.name));
         const callable = [...agent.tools.filter((tool) => tool.name !== NAME), ...deferred];
         const hooks = toolHooks(agent);
+        const hookApi = nestedHookApi(api);
         const parent = { taskId: api.taskId, callId: api.callId };
         const tools: CodemodeTool[] = callable.map((tool) => ({
           name: tool.name,
@@ -187,7 +215,7 @@ export const Codemode = defineExtension({
               if (hook.beforeTool === undefined) continue;
               let decision: Awaited<ReturnType<ToolHooks["beforeTool"]>>;
               try {
-                decision = await hook.beforeTool(call, api, nestedContext);
+                decision = await hook.beforeTool(call, hookApi, nestedContext);
               } catch (error) {
                 nestedContext.abortSignal?.throwIfAborted();
                 throw new Error(`Tool call blocked: ${errorMessage(error)}`, { cause: error });
@@ -223,11 +251,16 @@ export const Codemode = defineExtension({
                 return typeof value === "function" ? value.bind(target) : value;
               },
             });
-            let result = await tool.execute(validated, nested, nestedContext);
+            const executed = await tool.execute(validated, nested, nestedContext);
+            if (isPark(executed))
+              throw new Error(
+                `${tool.name} waits for work code mode can't wait on: call it directly`,
+              );
+            let result: ToolExecutionResult = executed;
             for (const hook of hooks) {
               if (hook.afterTool === undefined) continue;
               try {
-                result = (await hook.afterTool(call, result, api, nestedContext)) ?? result;
+                result = (await hook.afterTool(call, result, hookApi, nestedContext)) ?? result;
               } catch {
                 // As in Durable, a failing `afterTool` leaves the result as it was.
                 nestedContext.abortSignal?.throwIfAborted();

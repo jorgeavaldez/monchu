@@ -539,7 +539,7 @@ it("logs in to Claude Code with a setup-token from /login", async () => {
     send(screen, "sk-ant-oat01-private-token");
     await visible(screen, "logged in · claude-code");
     // No role is chosen in config.json, so the front follows the provider just logged in to.
-    await visible(screen, "claude-sonnet-5-5");
+    await visible(screen, "claude-sonnet-5-6");
     expect(screen.output).not.toContain("sk-ant-oat01-private-token");
     const auth: unknown = JSON.parse(await readFile(join(backend.home, "auth.json"), "utf8"));
     expect(auth).toMatchObject({ "claude-code": { access: "sk-ant-oat01-private-token" } });

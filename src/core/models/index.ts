@@ -85,8 +85,8 @@ const PROVIDER_ROLES: readonly { provider: string; front: ModelRole; worker: Mod
   { provider: "openai-codex", front: defaultConfig().front, worker: defaultConfig().worker },
   {
     provider: "claude-code",
-    front: { provider: "claude-code", modelId: "claude-sonnet-5-5", thinkingLevel: "low" },
-    worker: { provider: "claude-code", modelId: "claude-opus-5-5", thinkingLevel: "medium" },
+    front: { provider: "claude-code", modelId: "claude-sonnet-5-6", thinkingLevel: "low" },
+    worker: { provider: "claude-code", modelId: "claude-opus-5-6", thinkingLevel: "medium" },
   },
 ];
 

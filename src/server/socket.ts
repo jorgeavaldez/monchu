@@ -3,7 +3,8 @@ import { chmod, mkdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
-import { createHost, webSocketLink, type Link } from "@earendil-works/chord";
+import { createHost, TellingLink, webSocketLink, type Link } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { Server, type Principal } from "../api/contract.ts";
 import WebSocket, { WebSocketServer } from "ws";
 import { connectRemote } from "../api/connect.ts";
@@ -130,23 +131,27 @@ export async function attachOrStart(
 
 /** Ask the home's server to stop, and wait until it is gone; false when none runs. */
 export async function stopServer(path: string): Promise<boolean> {
-  const link = await dial(path);
-  if (link === undefined) return false;
-  const host = createHost<Principal>({
-    name: "stop",
-    kind: "client",
-    self: { kind: "core" },
-    onError: () => {},
+  const dialed = await dial(path);
+  if (dialed === undefined) return false;
+  const gone = Promise.withResolvers<void>();
+  const link = new TellingLink(dialed, {
+    linkLost: () => gone.resolve(),
+    linkClosed: () => gone.resolve(),
   });
-  const gone = new Promise<void>((done) => link.onClose(() => done()));
-  host.connect(link, { principal: { kind: "core" } });
+  const host = createHost<Principal>({ onError: () => {} });
+  await host.load([], BACKGROUND_CONTEXT);
+  host.connect(link, { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
   try {
-    const server = await host.get(Server, {}, { signal: AbortSignal.timeout(10_000) });
-    if (server.variant !== "owner") throw new Error("Only a person's login can stop Monchu");
-    await server.stop();
-    await gone;
+    const server = await host.get(
+      Server,
+      {},
+      withAbortSignal(AbortSignal.timeout(10_000), BACKGROUND_CONTEXT),
+    );
+    if (server.stop === undefined) throw new Error("Only a person's login can stop Monchu");
+    await server.stop(BACKGROUND_CONTEXT);
+    await gone.promise;
   } finally {
-    await host.close();
+    await host.close(BACKGROUND_CONTEXT);
   }
   return true;
 }

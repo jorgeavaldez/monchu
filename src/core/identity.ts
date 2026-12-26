@@ -1,4 +1,3 @@
-import type { Context } from "@earendil-works/chord";
 import {
   defineDoc,
   defineExtension,
@@ -10,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { homedir, hostname, release, type, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { rootRecord, RootsDoc } from "./agents/root-records.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 /**
  * Character budgets of the home files every request loads. Nothing is ever truncated: every file loads in full, and a
@@ -63,6 +63,7 @@ export const HomeBudgetDoc = defineDoc<{
   history: "latest",
   fork: "initial",
   initial: () => ({ levels: {}, sent: 0 }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 const RANK = { near: 1, full: 2 } as const;

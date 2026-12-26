@@ -1,7 +1,7 @@
 /** Connect to the core over the page's own WebSocket, then render. A dropped connection reconnects by itself. */
 import { startPages } from "./pages.ts";
 import { render } from "preact";
-import { webSocketLink, type Link, type WebSocketLike } from "@earendil-works/chord";
+import { webSocketLink, type Link } from "@earendil-works/chord";
 import { Wake } from "../api/awake.ts";
 import { connectRemote, OUTDATED_CORE } from "../api/connect.ts";
 import type { RemoteClient } from "../api/remote.ts";
@@ -34,26 +34,6 @@ async function up(): Promise<boolean> {
   return response !== undefined && response.status < 500;
 }
 
-/** The browser's socket as Chord's link sees it: binary messages arrive as ArrayBuffers. */
-function socketLike(socket: WebSocket): WebSocketLike {
-  socket.binaryType = "arraybuffer";
-  return {
-    get readyState() {
-      return socket.readyState;
-    },
-    send: (data) => socket.send(typeof data === "string" ? data : new Uint8Array(data)),
-    close: (code, reason) => socket.close(code, reason),
-    addEventListener(
-      type: "message" | "open" | "close" | "error",
-      listener: (event: { readonly data: unknown }) => void,
-    ) {
-      socket.addEventListener(type, (event) =>
-        listener({ data: event instanceof MessageEvent ? event.data : undefined }),
-      );
-    },
-  };
-}
-
 /** Every wait to connect again, cut short when the page is shown again or the network comes back. */
 const wake = new Wake();
 const sleep = (ms: number) => wake.wait(ms);
@@ -65,8 +45,8 @@ function backoff(): number {
   return wait;
 }
 
-/** The page's link to the core, and when it last heard anything on it: the core pings every 15 s. */
-let line: { link: Link; heard: number } | undefined;
+/** The page's link to the core, its socket, and when it last heard anything on it: the server pings every 15 s. */
+let line: { link: Link; socket: WebSocket; heard: number } | undefined;
 
 async function dial(): Promise<Link | undefined> {
   if (!(await up())) return undefined;
@@ -75,8 +55,8 @@ async function dial(): Promise<Link | undefined> {
       `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api`,
     );
     // Wrapped at once, so the core's first frames are never missed.
-    const link = webSocketLink(socketLike(opened));
-    const current = { link, heard: Date.now() };
+    const link = webSocketLink(opened);
+    const current = { link, socket: opened, heard: Date.now() };
     opened.addEventListener("message", () => {
       current.heard = Date.now();
     });
@@ -100,7 +80,7 @@ async function dial(): Promise<Link | undefined> {
 /**
  * Back from a locked screen, the background or no network: try again now rather than at the next wait's end, and drop a
  * socket the core went quiet on. A phone's network can go away under a frozen page without the socket ever hearing,
- * and it would otherwise wait out its 45 s ping timeout looking connected.
+ * and it would otherwise wait out its 30 s heartbeat looking connected.
  */
 function resumed(): void {
   if (document.visibilityState !== "visible") return;
@@ -113,10 +93,10 @@ function resumed(): void {
     if (
       shown === line &&
       shown !== undefined &&
-      !shown.link.closed &&
+      shown.socket.readyState === WebSocket.OPEN &&
       Date.now() - shown.heard > 20_000
     )
-      shown.link.close("quiet");
+      shown.link.close();
   }, 2000);
 }
 

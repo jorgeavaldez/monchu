@@ -1,7 +1,7 @@
-import type { JsonValue } from "@earendil-works/chord";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, JsonObject } from "@earendil-works/pi-durable";
 import { parseAttachmentsNote } from "../api/attachments.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
 
 /** Narrow the JSON document boundary before reading presentation fields. */
 function object(value: JsonValue | undefined): JsonObject | undefined {

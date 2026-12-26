@@ -11,7 +11,7 @@ import { Monchu } from "../src/core/backend.ts";
 import type { WebConfig } from "../src/core/config.ts";
 import { ingress, openCoreHost } from "../src/server/host.ts";
 import { serveWeb } from "../src/server/web.ts";
-import { cleanup, fauxRole, front, prepareHome, setup } from "./support.ts";
+import { cleanup, fauxRole, front, prepareHome, setup, context } from "./support.ts";
 
 afterEach(cleanup);
 
@@ -177,7 +177,7 @@ describe("web server", () => {
         ),
       ).rejects.toThrow("web.allow is empty");
     } finally {
-      await core.close();
+      await core.close(context);
       await backend.close();
     }
   });
@@ -285,7 +285,7 @@ describe("web server", () => {
       await serviceClient.close();
     } finally {
       await site.close();
-      await core.close();
+      await core.close(context);
       await backend.close();
       await provider.close();
     }
@@ -348,7 +348,7 @@ describe("web server", () => {
       const page = await connectRemote(async () => link, { onError: () => {} });
       if (page === undefined) throw new Error("The signed-in page did not connect");
       expect(page.client.home).toBe(home);
-      const dropped = new Promise<string>((done) => link.onClose(done));
+      const dropped = new Promise<void>((done) => socket.once("close", () => done()));
 
       const out = await get(
         port,
@@ -365,7 +365,7 @@ describe("web server", () => {
       );
     } finally {
       await site.close();
-      await core.close();
+      await core.close(context);
       await backend.close();
       await provider.close();
     }
@@ -429,7 +429,7 @@ describe("web server", () => {
       socket.close();
     } finally {
       await site.close();
-      await core.close();
+      await core.close(context);
       await backend.close();
       await provider.close();
     }
@@ -501,7 +501,7 @@ describe("web server", () => {
       await expect(stat(join(home, "web-client.json"))).rejects.toThrow();
     } finally {
       await site.close();
-      await core.close();
+      await core.close(context);
       await backend.close();
       await provider.close();
     }

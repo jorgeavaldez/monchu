@@ -3,13 +3,14 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { connectRemote } from "../src/api/connect.ts";
-import { Server, type Principal } from "../src/api/contract.ts";
+import { CoreLink, Server, Session, type Principal } from "../src/api/contract.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { openServerHost } from "../src/server/host.ts";
 import { Log } from "../src/telemetry/log.ts";
 import { presentation } from "../src/ui/state.ts";
 import {
   cleanup,
+  context,
   fauxRole,
   front,
   memoryCore,
@@ -40,7 +41,7 @@ async function openServer(opened: (backend: Monchu) => void = () => {}) {
   });
   let stops = 0;
   let url: string | null = null;
-  const server = openServerHost(core, {
+  const server = await openServerHost(core, {
     mode: "background",
     log: new Log(home),
     stop: () => stops++,
@@ -56,7 +57,7 @@ async function openServer(opened: (backend: Monchu) => void = () => {}) {
     const dialer = memoryDial(server.host, principal);
     const attached = await connectRemote(dialer.dial, { onError: () => {} });
     if (attached === undefined) throw new Error("Nothing answered");
-    return { ...attached, links: dialer.links };
+    return { ...attached, links: dialer.links, closed: dialer.closed };
   };
   return {
     core,
@@ -64,6 +65,7 @@ async function openServer(opened: (backend: Monchu) => void = () => {}) {
     attach,
     stops: () => stops,
     close: async () => {
+      server.retire();
       await core.stop();
       await server.close();
     },
@@ -79,7 +81,7 @@ describe("server", () => {
       expect(core.starts).toBe(0);
       const {
         client,
-        links,
+        closed,
         close: detach,
       } = await attach({
         kind: "client",
@@ -103,18 +105,18 @@ describe("server", () => {
         );
       await waitFor(() => said("before") && !presentation(view.value).busy);
 
-      // `/restart` replaces the core; the client's link to the server stays, and its view carries on.
+      // `/restart` replaces the core; the client's link to the server stays, and its view carries on. A new core
+      // that answers within a moment is no lost connection: nothing says so.
       await client.restart();
-      await waitFor(() => notices.includes("reconnected to Monchu"));
-      expect(core.starts).toBe(2);
+      await waitFor(() => core.starts === 2 && core.status.state === "running");
       expect(
         notices.filter((notice) => /Monchu/.test(notice) && !notice.includes("home file")),
-      ).toEqual(["connection to Monchu lost · reconnecting", "reconnected to Monchu"]);
-      expect(states).toEqual(["lost", "live"]);
+      ).toEqual([]);
+      expect(states).toEqual([]);
       expect(
         quiet.filter((notice) => notice.includes("connection") || notice.includes("reconnected")),
       ).toEqual([]);
-      expect(links.map((link) => link.closed)).toEqual([false]);
+      expect(closed).toEqual([false]);
       expect(said("before")).toBe(true);
       await root.submit("after", "server:2", "followUp");
       await waitFor(() => said("after"));
@@ -125,13 +127,12 @@ describe("server", () => {
     }
   }, 30_000);
 
-  it("reloads the core through the server, keeping clients' views, and catches a restarted core up", async () => {
-    const cores: Monchu[] = [];
-    const { server, attach, close } = await openServer((backend) => cores.push(backend));
+  it("reloads the core behind the server, keeping clients' sockets and views", async () => {
+    const { core, attach, close } = await openServer();
     try {
       const {
         client,
-        links,
+        closed,
         close: detach,
       } = await attach({
         kind: "client",
@@ -148,25 +149,21 @@ describe("server", () => {
         );
       await root.submit("before", "server:1", "followUp");
       await waitFor(() => said("before") && !presentation(view.value).busy);
-      const first = server.host.codeVersion;
 
-      // One reload moves the server and the core to the next code version; the client's socket and view stay.
+      // A reload swaps the core's code; the client's socket and view stay, and nothing says the core went away.
       expect(await client.reload()).toEqual(["extensions", "session"]);
-      expect(server.host.codeVersion).toBeGreaterThan(first);
-      expect(cores[0]?.host.codeVersion).toBe(server.host.codeVersion);
       await root.submit("reloaded", "server:2", "followUp");
       await waitFor(() => said("reloaded") && !presentation(view.value).busy);
-      expect(links.map((link) => link.closed)).toEqual([false]);
+      expect(closed).toEqual([false]);
       expect(
         notices.filter((notice) => /Monchu/.test(notice) && !notice.includes("home file")),
       ).toEqual([]);
 
-      // A new core starts behind the server; the server brings it to its code version before anything reaches it.
+      // A new core starts behind the server, on the code it was started with.
       await client.restart();
-      await waitFor(() => notices.includes("reconnected to Monchu"));
+      await waitFor(() => core.starts === 2 && core.status.state === "running");
       await root.submit("restarted", "server:3", "followUp");
       await waitFor(() => said("restarted"));
-      expect(cores[1]?.host.codeVersion).toBe(server.host.codeVersion);
       view.dispose();
       await detach();
     } finally {
@@ -180,19 +177,30 @@ describe("server", () => {
       const person = await attach({ kind: "client", connection: "a", person: true });
       const service = await attach({ kind: "client", connection: "b", person: false });
       await person.client.currentRoot();
-      const owner = await person.client.host.get(Server, {});
-      expect(owner.state.value).toMatchObject({
+      const owner = await person.client.host.get(Server, {}, context);
+      expect(owner.status.value).toMatchObject({
         mode: "background",
         core: { state: "running" },
         web: null,
       });
-      const viewer = await service.client.host.get(Server, {});
-      expect(viewer.variant).toBe("viewer");
-      if (owner.variant !== "owner") throw new Error("A person's server is the owner's");
+      const viewer = await service.client.host.get(Server, {}, context);
+      // A service login only looks: it is granted nothing.
+      expect([...viewer.granted]).toEqual([]);
+      expect(viewer.stop).toBeUndefined();
+      // Through the route, the core grants a person the session's owner methods, and a service login none.
+      const sessions = [
+        await person.client.host.get(Session, {}, context),
+        await service.client.host.get(Session, {}, context),
+      ];
+      expect(sessions.map((session) => session.granted.has("owner"))).toEqual([true, false]);
+      expect(sessions.map((session) => session.update !== undefined)).toEqual([true, false]);
+      for (const session of sessions) session.release();
+      const { web, stop } = owner;
+      if (web === undefined || stop === undefined) throw new Error("A person may start and stop");
       // `monchu --web` on a running server: it serves the web client from then on, and every client sees it.
-      expect(await owner.web({})).toBe("http://127.0.0.1:7420/");
-      await waitFor(() => viewer.state.value.web === "http://127.0.0.1:7420/");
-      await owner.stop();
+      expect(await web(context)).toBe("http://127.0.0.1:7420/");
+      await waitFor(() => viewer.status.value.web === "http://127.0.0.1:7420/");
+      await stop(context);
       await waitFor(() => stops() === 1);
       owner.release();
       viewer.release();
@@ -202,6 +210,21 @@ describe("server", () => {
       await close();
     }
   });
+});
+
+describe("server that starts its core itself", () => {
+  it("holds the core's link with no client, as a core whose link nobody takes would close itself", async () => {
+    const cores: Monchu[] = [];
+    const { core, server, close } = await openServer((backend) => cores.push(backend));
+    try {
+      await server.startCore();
+      expect(core.starts).toBe(1);
+      // The route took the new core's link: the server's own hold reached it.
+      await waitFor(() => cores[0]?.host.references(CoreLink).value.length === 1);
+    } finally {
+      await close();
+    }
+  }, 30_000);
 });
 
 describe("server with a core that can't start", () => {
@@ -237,7 +260,7 @@ describe("server after a lost core link", () => {
       await first.client.currentRoot();
       await first.close();
       // Android froze both processes past the ping timeout: the link closes, the core process runs on.
-      (await core.start()).close("ping timeout");
+      (await core.start()).close();
       const second = await attach({ kind: "client", connection: "b", person: true });
       expect(core.starts).toBe(2);
       const root = await front(second.client);

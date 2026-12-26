@@ -1,17 +1,18 @@
 import { createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { Frame } from "@earendil-works/chord";
+import { memberNames, type Contract, type Message } from "@earendil-works/chord";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { UPLOAD_CHUNK_BYTES } from "../src/api/attachments.ts";
 import { connectRemote, OUTDATED_CORE } from "../src/api/connect.ts";
-import type { Principal } from "../src/api/contract.ts";
+import { Root, Session, type Principal } from "../src/api/contract.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { MemoryStore } from "../src/core/secrets/vault.ts";
 import { openCoreHost, type CoreHost } from "../src/server/host.ts";
 import { presentation } from "../src/ui/state.ts";
 import {
   cleanup,
+  context,
   fauxRole,
   front,
   memoryDial,
@@ -59,7 +60,7 @@ async function openCore() {
     backend,
     host,
     close: async () => {
-      await host.close();
+      await host.close(context);
       await backend.close();
     },
   };
@@ -83,48 +84,76 @@ async function attach(
   return { ...attached, links: dialer.links };
 }
 
-/** A call frame's member and arguments replaced, as a client outside the contract would send them. */
-const calling =
-  (member: string, replace: { member?: string; args?: unknown }) =>
-  (frame: Frame): Frame =>
-    frame.t === "call" && frame.member === member ? { ...frame, ...replace } : frame;
+/** A method's index on a link: into the sorted names of every method of the contract, as a person's binding has them. */
+function methodIndex(type: Contract, name: string): number {
+  const index = memberNames(type).methods.toSorted().indexOf(name);
+  if (index < 0) throw new Error(`No method ${name}`);
+  return index;
+}
+
+/** A part's JSON value, as the codec gives it: text, or UTF-8 bytes. */
+function partValue(part: unknown): unknown {
+  if (typeof part === "string") return JSON.parse(part);
+  if (part instanceof Uint8Array) return JSON.parse(new TextDecoder().decode(part));
+  throw new Error("A compressed part");
+}
+
+/** The next call message rewritten to call `method` with `args`, as a client outside the contract would send it. */
+function calling(method: number, args?: unknown): (message: Message) => Message {
+  let done = false;
+  return (message) => {
+    if (done || message.kind !== "call") return message;
+    done = true;
+    return { ...message, method, ...(args === undefined ? {} : { args: JSON.stringify(args) }) };
+  };
+}
+
+/** Records the ids of the holds a client opens for type `name`, passing every message on. */
+function holdsOf(name: string, holds: Set<number>): (message: Message) => Message {
+  return (message) => {
+    if (message.kind === "hold" && message.type === name) holds.add(message.hold);
+    return message;
+  };
+}
 
 describe("wire", () => {
-  it("runs a call only with arguments that pass its schema, and never a prototype member", async () => {
+  it("runs a call only with arguments that pass its schema, and only a method of the binding", async () => {
     const core = await openCore();
-    let rewrite: (frame: Frame) => Frame = (frame) => frame;
+    let rewrite: (message: Message) => Message = (message) => message;
     const { client, close } = await attach(core.host, person("a"), {
-      send: (frame) => rewrite(frame),
+      send: (message) => rewrite(message),
     });
     try {
       const root = client.root(await client.currentRoot());
       expect(await root.workers()).toEqual([]);
-      rewrite = calling("submit", { args: { message: 42, requestId: "r", whenBusy: "followUp" } });
-      await expect(root.submit("hi", "r", "followUp")).rejects.toThrow(/^invalid\/args/);
-      rewrite = calling("submit", { args: { message: "hi", requestId: "r", whenBusy: "later" } });
-      await expect(root.submit("hi", "r", "followUp")).rejects.toThrow(/^invalid\/args/);
-      for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
-        rewrite = calling("workers", { member: name });
-        await expect(root.workers()).rejects.toThrow(/^not_in_variant/);
-      }
-      rewrite = (frame) => frame;
+      const submit = methodIndex(Root, "submit");
+      rewrite = calling(submit, { message: 42, requestId: "r", whenBusy: "followUp" });
+      await expect(root.workers()).rejects.toMatchObject({ code: "invalid", reason: "args" });
+      rewrite = calling(submit, { message: "hi", requestId: "r", whenBusy: "later" });
+      await expect(root.workers()).rejects.toMatchObject({ code: "invalid", reason: "args" });
+      rewrite = calling(submit, { message: "hi", requestId: "r", whenBusy: "followUp", extra: 1 });
+      await expect(root.workers()).rejects.toMatchObject({ code: "invalid", reason: "args" });
+      rewrite = (message) => message;
       await root.submit("checked", "r:1", "followUp");
+      expect(await root.workers()).toEqual([]);
     } finally {
       await close();
       await core.close();
     }
   });
 
-  it("refuses a core or a client that speaks another protocol", async () => {
+  it("refuses a core that speaks another protocol", async () => {
     const core = await openCore();
     try {
-      const hello = (frame: Frame): Frame =>
-        frame.t === "hello" ? { ...frame, protocol: (frame.protocol ?? 1) + 1 } : frame;
-      // The client says another version: the core closes, and the client learns it is outdated.
-      await expect(attach(core.host, person("a"), { send: hello })).rejects.toThrow(OUTDATED_CORE);
-      // The core says another version: the client refuses it itself.
+      const hello = (message: Message): Message =>
+        message.kind === "hello" ? { ...message, protocol: message.protocol + 1 } : message;
+      // The core says another version: the client refuses it, and learns it is outdated.
       await expect(attach(core.host, person("b"), { receive: hello })).rejects.toThrow(
         OUTDATED_CORE,
+      );
+      // The client says another version: the core refuses it and closes.
+      await expect(attach(core.host, person("a"), { send: hello })).rejects.toThrow(
+        "Connection to Monchu lost",
       );
     } finally {
       await core.close();
@@ -133,11 +162,16 @@ describe("wire", () => {
 
   it("sends a view's snapshot, then ops that rebuild it", async () => {
     const core = await openCore();
-    const frames: Frame[] = [];
+    const holds = new Set<number>();
+    const seen: string[] = [];
     const { client, close } = await attach(core.host, person("a"), {
-      receive: (frame) => {
-        if (frame.t === "state" && frame.m === "view") frames.push(frame);
-        return frame;
+      send: holdsOf("monchu.conversation", holds),
+      receive: (message) => {
+        if (message.kind === "bound" && message.holds.some((entry) => holds.has(entry.hold)))
+          seen.push("bound");
+        if (message.kind === "state" && message.holds.some((entry) => holds.has(entry.hold)))
+          seen.push("state");
+        return message;
       },
     });
     try {
@@ -154,10 +188,9 @@ describe("wire", () => {
           !presentation(view.value).busy,
       );
       await waitFor(() => JSON.stringify(view.value) === JSON.stringify(local.value));
-      const kinds = frames.map((frame) => (frame.t === "state" ? frame.as : frame.t));
-      expect(kinds[0]).toBe("snap");
-      expect(kinds.slice(1).every((kind) => kind === "ops")).toBe(true);
-      expect(kinds.length).toBeGreaterThan(2);
+      expect(seen[0]).toBe("bound");
+      expect(seen.slice(1).every((kind) => kind === "state")).toBe(true);
+      expect(seen.length).toBeGreaterThan(2);
       local.dispose();
       view.dispose();
     } finally {
@@ -183,7 +216,7 @@ describe("wire", () => {
       const stopNotices = client.onReport((message) => notices.push(message));
 
       // The core drops the connection, as a restart does, and answers again only later.
-      links[0]?.close("restart");
+      links[0]?.close();
       await waitFor(() => notices.includes("connection to Monchu lost · reconnecting"));
       await expect(client.renameRoot(id, "lost")).rejects.toThrow("Not connected to Monchu");
       await core.backend.renameRoot(id, "while away");
@@ -204,55 +237,28 @@ describe("wire", () => {
     }
   });
 
-  it("gets the session again when the other side releases it, so calls work again", async () => {
-    const core = await openCore();
-    let session: number | undefined;
-    let release = false;
-    const { client, close } = await attach(core.host, person("a"), {
-      send: (frame) => {
-        if (frame.t === "hold" && JSON.stringify(frame.token).includes("monchu.session"))
-          session ??= frame.id;
-        return frame;
-      },
-      // The next frame for the session's hold arrives as its end, released, as a stopping core's relay may say it.
-      receive: (frame) => {
-        if (!release || frame.t !== "state" || frame.hold !== session) return frame;
-        release = false;
-        return { t: "gone", id: frame.hold, error: { code: "released", message: "released" } };
-      },
-    });
-    try {
-      const id = await client.currentRoot();
-      const states: string[] = [];
-      client.onConnection((state) => states.push(state));
-      release = true;
-      await core.backend.renameRoot(id, "released");
-      await waitFor(() => states.includes("live"));
-      expect(states).toEqual(["lost", "live"]);
-      await client.renameRoot(id, "back");
-    } finally {
-      await close();
-      await core.close();
-    }
-  });
-
   it("tells a client whose contracts the core outgrew that it is outdated, without waiting", async () => {
     const core = await openCore();
-    let session: number | undefined;
+    const holds = new Set<number>();
     let outgrown = false;
     const errors: string[] = [];
     const dialer = memoryDial(core.host, person("a"), (link) =>
       tamper(link, {
-        send: (frame) => {
-          if (frame.t === "hold" && JSON.stringify(frame.token).includes("monchu.session"))
-            session ??= frame.id;
-          return frame;
-        },
+        send: holdsOf("monchu.session", holds),
         // As a core updated to a new Session version answers this client's reference.
-        receive: (frame) =>
-          outgrown && frame.t === "state" && frame.hold === session
-            ? { t: "gone", id: frame.hold, error: { code: "upgrade_required", message: "changed" } }
-            : frame,
+        receive: (message) => {
+          if (!outgrown || message.kind !== "state") return message;
+          const entry = message.holds.find((each) => holds.has(each.hold));
+          if (entry === undefined) return message;
+          return {
+            kind: "failed",
+            hold: entry.hold,
+            cause: {
+              kind: "waiting",
+              error: { kind: "chord", error: { code: "contract_mismatch", message: "changed" } },
+            },
+          };
+        },
       }),
     );
     const attached = await connectRemote(dialer.dial, {
@@ -271,20 +277,53 @@ describe("wire", () => {
     }
   });
 
+  it("tells a client the core refuses from its first reference that it is outdated", async () => {
+    const core = await openCore();
+    const holds = new Set<number>();
+    // As a core already on a new Session version answers this client's first hold.
+    const dialer = memoryDial(core.host, person("a"), (link) =>
+      tamper(link, {
+        send: holdsOf("monchu.session", holds),
+        receive: (message) => {
+          if (message.kind !== "bound") return message;
+          const entry = message.holds.find((each) => holds.has(each.hold));
+          if (entry === undefined) return message;
+          return {
+            kind: "failed",
+            hold: entry.hold,
+            cause: {
+              kind: "waiting",
+              error: { kind: "chord", error: { code: "contract_mismatch", message: "changed" } },
+            },
+          };
+        },
+      }),
+    );
+    try {
+      await expect(connectRemote(dialer.dial, { onError: () => {} })).rejects.toThrow(
+        OUTDATED_CORE,
+      );
+    } finally {
+      await core.close();
+    }
+  });
+
   it("uploads an attachment through dropped connections, before it starts and between its chunks", async () => {
     const core = await openCore();
     const back = Promise.withResolvers<void>();
     let cut: (() => void) | undefined;
+    const upload = methodIndex(Root, "upload");
     const { client, close, links } = await attach(
       core.host,
       person("a"),
       {
         // The second chunk never arrives: the link drops under it, as a phone suspending the page does.
-        send: (frame) => {
-          if (cut === undefined || frame.t !== "call" || frame.member !== "upload") return frame;
-          const args = frame.args;
+        send: (message) => {
+          if (cut === undefined || message.kind !== "call" || message.method !== upload)
+            return message;
+          const args = partValue(message.args);
           if (typeof args !== "object" || args === null || !("offset" in args) || args.offset === 0)
-            return frame;
+            return message;
           queueMicrotask(cut);
           cut = undefined;
           return undefined;
@@ -301,7 +340,7 @@ describe("wire", () => {
         readFile(join(core.backend.home, "attachments", attachment.id));
 
       // Picked while the connection is down: the upload waits for it instead of failing.
-      links[0]?.close("suspended");
+      links[0]?.close();
       await waitFor(() => notices.includes("connection to Monchu lost · reconnecting"));
       const waiting = root.attach("picked.bin", bytes);
       back.resolve();
@@ -312,9 +351,8 @@ describe("wire", () => {
 
       // Dropped between chunks: the chunk goes again once the core is back.
       notices.length = 0;
-      cut = () => links.at(-1)?.close("suspended");
+      cut = () => links.at(-1)?.close();
       const second = root.attach("cut.bin", bytes);
-      await waitFor(() => notices.includes("reconnected to Monchu"));
       expect(await second).toMatchObject({ name: "cut.bin", size: bytes.length });
       expect((await stored(await second)).equals(bytes)).toBe(true);
       stopNotices();
@@ -329,7 +367,7 @@ describe("wire", () => {
     // The client stops acknowledging what it got, as one behind a stalled tunnel does.
     let stalled = false;
     const { client, close } = await attach(core.host, person("a"), {
-      send: (frame) => (stalled && frame.t === "ack" ? undefined : frame),
+      send: (message) => (stalled && message.kind === "ack" ? undefined : message),
     });
     try {
       const root = await front(client);
@@ -340,9 +378,10 @@ describe("wire", () => {
       await root.submit(long, "slow:1", "followUp");
       const local = await (await front(core.backend)).viewState();
       await waitFor(() => !presentation(local.value).busy && local.value.entries.length > 1);
-      // Calls never wait behind state.
-      expect(await root.workers()).toEqual([]);
+      // The state it hasn't read waits for it.
       expect(JSON.stringify(view.value).length).toBeLessThan(JSON.stringify(local.value).length);
+      // Calls never wait behind state: an answer comes with the state the call saw.
+      expect(await root.workers()).toEqual([]);
       stalled = false;
       await root.submit("again", "slow:2", "followUp");
       await waitFor(() => JSON.stringify(view.value) === JSON.stringify(local.value), 20_000);
@@ -357,15 +396,15 @@ describe("wire", () => {
   it("keeps each connection's logins its own, and a service login can't update", async () => {
     const core = await openCore();
     const owner = await attach(core.host, person("owner"));
-    let rewrite: (frame: Frame) => Frame = (frame) => frame;
+    let rewrite: (message: Message) => Message = (message) => message;
     const stranger = await attach(core.host, person("stranger"), {
-      send: (frame) => rewrite(frame),
+      send: (message) => rewrite(message),
     });
-    const service = await attach(
-      core.host,
-      { kind: "client", connection: "service", person: false },
-      { send: (frame) => rewrite(frame) },
-    );
+    const service = await attach(core.host, {
+      kind: "client",
+      connection: "service",
+      person: false,
+    });
     try {
       const prompted = Promise.withResolvers<string>();
       const answer = Promise.withResolvers<string>();
@@ -378,21 +417,19 @@ describe("wire", () => {
       });
       expect(await prompted.promise).toBe("secret");
       // Another connection can't answer it: the login is the owner's connection's alone.
-      rewrite = calling("jobs", {
-        member: "loginAnswer",
-        args: { login: "1", prompt: 1, value: "stolen" },
+      rewrite = calling(methodIndex(Session, "loginAnswer"), {
+        login: "1",
+        prompt: 1,
+        value: "stolen",
       });
       await expect(stranger.client.jobs()).rejects.toThrow("No login 1 on this connection");
-      rewrite = (frame) => frame;
+      rewrite = (message) => message;
       answer.resolve("owner-key");
       await login;
 
       await expect(service.client.update("edge")).rejects.toThrow(
         "Only a person's login can update Monchu, not a service token",
       );
-      // Even sent by hand, `update` isn't a method of the service's session.
-      rewrite = calling("restart", { member: "update", args: { release: "edge" } });
-      await expect(service.client.restart()).rejects.toThrow(/^not_in_variant/);
     } finally {
       await owner.close();
       await stranger.close();
@@ -426,7 +463,7 @@ describe("wire", () => {
       });
       await prompted.promise;
       // The page goes away to fetch the key, and its socket with it.
-      links[0]?.close("suspended");
+      links[0]?.close();
       await waitFor(() => notices.includes("connection to Monchu lost · reconnecting"));
       back.resolve();
       await waitFor(() => notices.includes("reconnected to Monchu"));
@@ -452,18 +489,61 @@ describe("wire", () => {
     }
   });
 
-  it("takes a secret from a person only, never echoing its value", async () => {
+  it("never lets a service login reach update or the secret methods, even sent by hand", async () => {
     const core = await openCore();
-    const owner = await attach(core.host, person("owner"));
-    let rewrite: (frame: Frame) => Frame = (frame) => frame;
-    const ownerByHand = await attach(core.host, person("by-hand"), {
-      send: (frame) => rewrite(frame),
-    });
+    let rewrite: (message: Message) => Message = (message) => message;
     const service = await attach(
       core.host,
       { kind: "client", connection: "service", person: false },
-      { send: (frame) => rewrite(frame) },
+      { send: (message) => rewrite(message) },
     );
+    const owner = ["setSecret", "deleteSecret", "declineSecret", "update"];
+    try {
+      // The core granted it the session without `owner`: its reference has none of them.
+      const session = await service.client.host.get(Session, {}, context);
+      expect(session.granted.has("owner")).toBe(false);
+      expect(
+        owner.filter((name) => name in session && Reflect.get(session, name) !== undefined),
+      ).toEqual([]);
+      session.release();
+      // Sent by hand at the indexes a person's session has them, each lands on another of its own methods, or on none.
+      const sent = {
+        setSecret: { input: { name: "STOLEN", kind: "value", value: "stolen-value" } },
+        deleteSecret: { name: "STOLEN" },
+        declineSecret: { name: "STOLEN" },
+        update: { release: "edge" },
+      };
+      for (const [name, args] of Object.entries(sent)) {
+        await waitFor(() => service.client.connected);
+        rewrite = calling(methodIndex(Session, name), args);
+        await expect(service.client.jobs()).rejects.toThrow();
+        rewrite = (message) => message;
+      }
+      const names: string[] = [];
+      const stop = await core.backend.watchSecrets((state) =>
+        names.push(...state.secrets.map((secret) => secret.name)),
+      );
+      stop();
+      expect(names).not.toContain("STOLEN");
+      expect(core.backend.release.updating).toBeNull();
+    } finally {
+      await service.close();
+      await core.close();
+    }
+  });
+
+  it("takes a secret from a person only, never echoing its value", async () => {
+    const core = await openCore();
+    const owner = await attach(core.host, person("owner"));
+    let rewrite: (message: Message) => Message = (message) => message;
+    const ownerByHand = await attach(core.host, person("by-hand"), {
+      send: (message) => rewrite(message),
+    });
+    const service = await attach(core.host, {
+      kind: "client",
+      connection: "service",
+      person: false,
+    });
     const value = "wire-secret-value-123";
     try {
       const states: string[] = [];
@@ -478,24 +558,15 @@ describe("wire", () => {
       await expect(
         service.client.setSecret({ name: "STOLEN", kind: "value", value }),
       ).rejects.toThrow("Only a person's login can change secrets, not a service token");
-      // Even sent by hand, the service's session has no secret methods.
-      rewrite = calling("restart", {
-        member: "setSecret",
-        args: { input: { name: "STOLEN", kind: "value", value } },
-      });
-      await expect(service.client.restart()).rejects.toThrow(/^not_in_variant/);
-      rewrite = calling("restart", { member: "deleteSecret", args: { name: "WIRE_TOKEN" } });
-      await expect(service.client.restart()).rejects.toThrow(/^not_in_variant/);
       // A malformed entry is refused without quoting the value back.
-      rewrite = calling("restart", {
-        member: "setSecret",
-        args: { input: { name: "BAD", kind: "other", value } },
+      rewrite = calling(methodIndex(Session, "setSecret"), {
+        input: { name: "BAD", kind: "other", value },
       });
       const refused = await ownerByHand.client.restart().then(
         () => "",
-        (error: unknown) => String(error),
+        (error: unknown) => JSON.stringify(error) + String(error),
       );
-      expect(refused).toMatch(/invalid\/args/);
+      expect(refused).toMatch(/invalid/);
       expect(refused).not.toContain(value);
     } finally {
       await owner.close();

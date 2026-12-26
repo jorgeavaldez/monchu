@@ -1,6 +1,4 @@
 // The bundled jj plugin. Ported from the `jj` tool in the user's Pi extensions (jj-tool.ts) and extended with writes.
-import { isJsonValue } from "@earendil-works/chord";
-import { Type, type Static, type TSchema } from "@earendil-works/pi-ai";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { execFile, spawn } from "node:child_process";
 import { access } from "node:fs/promises";
@@ -8,6 +6,8 @@ import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { Check } from "typebox/value";
 import { definePlugin, defineTool } from "../../plugin.ts";
+import { isJsonValue } from "@earendil-works/chord/json";
+import { Type, type Static, type TSchema } from "typebox";
 
 const strict = { additionalProperties: false };
 const text = (description?: string) =>

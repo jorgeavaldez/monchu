@@ -10,9 +10,15 @@ import {
   type ContentBlock,
   type UserContentBlock,
 } from "cc-session-io";
-import { memoryLinkPair, type Context, type Frame, type Link } from "@earendil-works/chord";
+import {
+  binaryCodec,
+  memoryLinkPair,
+  TellingLink,
+  type Link,
+  type Message as WireMessage,
+} from "@earendil-works/chord";
 import type { ServerStatus } from "../src/api/contract.ts";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   createModels,
   createProvider,
@@ -37,6 +43,7 @@ import {
 import {
   type Conversation,
   type ConversationId,
+  type ConversationView,
   createRegistry,
   type EntryRecord,
   Harness,
@@ -72,7 +79,8 @@ import { createPiTools } from "../src/core/tools/pi-tools.ts";
 import { MemoryStore, Vault } from "../src/core/secrets/vault.ts";
 import { createWorkerTools, WorkersDoc } from "../src/core/agents/workers.ts";
 import { rootRecord, RootsDoc } from "../src/core/agents/root-records.ts";
-import type { Client, RootClient } from "../src/api/client.ts";
+import type { Client, RootClient, Watched } from "../src/api/client.ts";
+import { activeWatch, activeWindow } from "../src/core/active-view.ts";
 import type { Principal } from "../src/api/contract.ts";
 import type { CoreHost, CoreProcess } from "../src/server/host.ts";
 import { serveUpstream } from "../src/server/child.ts";
@@ -1030,6 +1038,39 @@ export async function logText(home: string): Promise<string> {
     .join("\n");
 }
 
+/**
+ * A Durable conversation's view as Monchu's clients follow it (`Watched`): the active context of a window that holds it
+ * whole, the current value once soon, then each new one.
+ */
+export async function viewState(
+  conversation: Conversation,
+  context: Context,
+): Promise<Watched<ConversationView>> {
+  const watch = activeWatch(
+    await conversation.watch(context, await activeWindow(conversation, context)),
+  );
+  const listeners = new Set<(value: ConversationView) => void>();
+  watch.start((value) => {
+    for (const listener of listeners) listener(value);
+  });
+  return {
+    get value() {
+      return watch.value;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      queueMicrotask(() => {
+        if (listeners.has(listener)) listener(watch.value);
+      });
+      return () => listeners.delete(listener);
+    },
+    dispose() {
+      listeners.clear();
+      void watch.stop();
+    },
+  };
+}
+
 /** The current root of a client, where tests send what the user types: the in-process `Front`, or a remote root. */
 export async function front(client: Monchu): Promise<Front>;
 export async function front(client: Client): Promise<RootClient>;
@@ -1038,57 +1079,63 @@ export async function front(client: Client): Promise<RootClient> {
 }
 
 /**
- * A link whose frames a test rewrites on their way out or in, as a client that breaks its contract would; a rewrite
- * returning `undefined` drops the frame.
+ * A link whose messages a test rewrites on their way out or in, as a client that breaks its contract would; a rewrite
+ * returning `undefined` drops the message. Messages cross in Chord's binary codec, every host's default.
  */
 export function tamper(
   link: Link,
   rewrite: {
-    send?: (frame: Frame) => Frame | undefined;
-    receive?: (frame: Frame) => Frame | undefined;
+    send?: (message: WireMessage) => WireMessage | undefined;
+    receive?: (message: WireMessage) => WireMessage | undefined;
   },
 ): Link {
-  const pass = (frame: Frame) => frame;
+  const pass = (message: WireMessage) => message;
   const out = rewrite.send ?? pass;
   const into = rewrite.receive ?? pass;
   return {
-    get closed() {
-      return link.closed;
+    send: (bytes) => {
+      const sent = out(binaryCodec.decode(bytes));
+      if (sent !== undefined) link.send(binaryCodec.encode(sent));
     },
-    send: (frame) => {
-      const sent = out(frame);
-      return sent === undefined ? undefined : link.send(sent);
-    },
-    receive: (handler) =>
-      link.receive((frame) => {
-        const received = into(frame);
-        if (received !== undefined) handler(received);
+    onMessage: (listener) =>
+      link.onMessage((bytes) => {
+        const received = into(binaryCodec.decode(bytes));
+        if (received !== undefined) listener(binaryCodec.encode(received));
       }),
-    onClose: (handler) => link.onClose(handler),
-    close: (reason) => link.close(reason),
+    onClose: (listener) => link.onClose(listener),
+    close: () => link.close(),
   };
 }
 
 /**
  * Dial a core host over memory links, the way a client dials the socket: each dial is a new pair, accepted as
  * `principal`, or as the one it makes for each dial, as the server stamps every socket. `links` holds the core's ends,
- * so a test can drop a connection as a restarting core does.
+ * so a test can drop a connection as a restarting core does, and `closed` says which of them closed.
  */
 export function memoryDial(
   host: CoreHost,
   principal: Principal | (() => Principal),
   wrap: (link: Link) => Link = (link) => link,
-): { dial: () => Promise<Link>; links: Link[] } {
+): { dial: () => Promise<Link>; links: Link[]; closed: boolean[] } {
   const links: Link[] = [];
+  const closed: boolean[] = [];
   return {
     links,
+    closed,
     dial: async () => {
       const [core, client] = memoryLinkPair();
-      links.push(core);
-      host.accept(core, {
-        principal: typeof principal === "function" ? principal() : principal,
-        kind: "client",
+      const index = links.length;
+      closed.push(false);
+      const told = new TellingLink(core, {
+        linkLost: () => (closed[index] = true),
+        linkClosed: () => (closed[index] = true),
       });
+      links.push(told);
+      host.accept(
+        told,
+        { principal: typeof principal === "function" ? principal() : principal },
+        context,
+      );
       return wrap(client);
     },
   };

@@ -101,6 +101,7 @@ const FRONT_CALLS: Record<string, { tool: string; args: JsonObject }> = {
   "pause pr": { tool: "job", args: { action: "pause", name: "pr" } },
   "resume pr": { tool: "job", args: { action: "resume", name: "pr" } },
   "delete pr": { tool: "job", args: { action: "delete", name: "pr" } },
+  "delete other": { tool: "job", args: { action: "delete", name: "other" } },
   "start w": { tool: "start_worker", args: { name: "w", task: "make watch" } },
   "make watch": {
     tool: "job",
@@ -195,7 +196,8 @@ const FRONT_CALLS: Record<string, { tool: string; args: JsonObject }> = {
 
 async function withJobs() {
   const value = await setup();
-  value.registry.install(createJobs(() => fauxRole, value.directory, value.vault).extension);
+  const jobs = createJobs(() => fauxRole, value.directory, value.vault);
+  value.registry.install(jobs.extension);
   await writeFile(join(value.directory, "state.txt"), "pending\n");
   /** What a job's worker answers; the front's requests follow `FRONT_CALLS`. */
   let answer = "ok";
@@ -211,6 +213,7 @@ async function withJobs() {
   });
   return {
     ...value,
+    jobs,
     jobMessages,
     answer: (text: string) => {
       answer = text;
@@ -318,6 +321,35 @@ describe("jobs", () => {
       "resumed",
       "deleted",
     ]);
+    await harness.close(context);
+  });
+
+  it("gives a scheduled job whose runner ended a new one, which runs it", async () => {
+    const value = await withJobs();
+    const { harness, root } = await open(value);
+    await send(root, "watch");
+    await waitForEvent(harness, 2);
+    const job = (await harness.snapshot(JobsDoc, context))?.jobs[0];
+    assert(job !== undefined);
+    // Its runner ends without the job, as a fault would end it; another's too.
+    await harness.abortTask(job.taskId, context);
+    await harness.waitForTask(job.taskId, context);
+    const other = { ...job, name: "other" };
+    await harness.commit(async (tx) => void (await tx.doc(JobsDoc)).jobs.push(other), context);
+    expect((await harness.snapshot(JobsDoc, context))?.jobs[0]?.status).toBe("active");
+    expect(await harness.commit((tx) => value.jobs.reviveJobs(tx), context)).toEqual([
+      "pr",
+      "other",
+    ]);
+    const revived = (await harness.snapshot(JobsDoc, context))?.jobs[0];
+    assert(revived !== undefined);
+    expect(revived.taskId).not.toBe(job.taskId);
+    // The new runner takes run now, as the old one would have.
+    await writeFile(join(value.directory, "state.txt"), "merged\n");
+    await send(root, "poll pr");
+    expect((await waitForEvent(harness, 5)).map((event) => event.kind)).toContain("changed");
+    await send(root, "delete other");
+    expect(await harness.commit((tx) => value.jobs.reviveJobs(tx), context)).toEqual([]);
     await harness.close(context);
   });
 

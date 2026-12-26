@@ -99,16 +99,14 @@ describe("a home that breaks the core", () => {
     try {
       const crashes = async () =>
         (await logText(home)).split("\n").filter((line) => line === "core crashed").length;
-      const reconnected = () =>
-        monchu.notices.filter((notice) => notice === "reconnected to Monchu").length;
       // The first crash: the core comes back as it was, plugin and all.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
-      await waitFor(async () => (await crashes()) === 1 && reconnected() === 1, 60_000);
+      await waitFor(async () => (await crashes()) === 1 && monchu.client.connected, 60_000);
       await answers(monchu.client, "back");
       expect(monchu.client.commands().map((command) => command.name)).toContain("boom");
       // The second crash within minutes: the core comes back without home plugins.
       await (await front(monchu.client)).command("boom", "").catch(() => "");
-      await waitFor(async () => (await crashes()) === 2 && reconnected() === 2, 60_000);
+      await waitFor(async () => (await crashes()) === 2 && monchu.client.connected, 60_000);
       await expect((await front(monchu.client)).command("boom", "")).rejects.toThrow(
         "Unknown command",
       );

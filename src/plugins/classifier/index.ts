@@ -11,7 +11,6 @@
  * `plugins.classifier` in `config.json` (`{ "provider": "opencode", "modelId": "jev-1.13" }`; `null` turns the classifier off on every
  * device). It runs only while that provider has credentials, and never falls back to another model.
  */
-import type { Context } from "@earendil-works/chord";
 import type { ClassifierContext, ClassifierModel, ClassifierApi } from "@earendil-works/pi-ai";
 import {
   LiveDoc,
@@ -32,6 +31,7 @@ import {
   type SubmissionId,
   type WorkerProfile,
 } from "../../plugin.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 /** Below this probability of its pick an answer informs the front but never nudges or escalates. */
 const SURE = 0.75;
@@ -87,6 +87,7 @@ export const AssessmentsDoc = defineDoc<{ items: Assessment[] }>({
   history: "latest",
   fork: "initial",
   initial: () => ({ items: [] }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 /**
@@ -100,6 +101,7 @@ export const RoutingDoc = defineDoc<{ paused: boolean; failure?: string }>({
   history: "latest",
   fork: "initial",
   initial: () => ({ paused: false }),
+  checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= 31,
 });
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;

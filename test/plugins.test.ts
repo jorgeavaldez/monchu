@@ -1,5 +1,5 @@
-import { getCurrentTools, Type, type Message } from "@earendil-works/pi-ai";
-import { Type as TypeboxType } from "typebox";
+import { getCurrentTools, type Message } from "@earendil-works/pi-ai";
+import { Type as TypeboxType, Type } from "typebox";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";

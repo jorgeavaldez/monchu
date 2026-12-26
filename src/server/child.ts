@@ -1,17 +1,20 @@
 /**
- * The core as the server's child process: it takes the home's lock, opens the store and its Chord host upstream of
- * the server, and says it is ready. It closes the way Monchu always closes (Durable's `close`) when the server asks it
- * to, and also when the server is gone without asking (killed, crashed), so it never runs on as an orphan.
+ * The core as the server's child process: it takes the home's lock, opens the store and its Chord host below the
+ * server, and says it is ready. It closes the way Monchu always closes (Durable's `close`) when the server asks it to,
+ * and also when the server is gone without asking (killed, crashed), so it never runs on as an orphan.
  */
-import { ChordError, ipcLink, type IpcChannel, type Link } from "@earendil-works/chord";
-import { childControl } from "@earendil-works/chord/node";
+import { ipcLink, type IpcPort, type Link } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Server } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
 import { containPluginFault } from "../core/plugins.ts";
-import { openCoreHost, Reloads, type CoreHost } from "./host.ts";
+import { openCoreHost, type CoreHost } from "./host.ts";
+import { childControl } from "./manager.ts";
+
+const context = BACKGROUND_CONTEXT;
 
 /** The IPC channel to the server: a forked child always has one. */
-function channel(): IpcChannel {
+function channel(): IpcPort {
   const send = process.send?.bind(process);
   if (send === undefined) throw new Error("The core runs only as the server's child");
   return {
@@ -21,8 +24,9 @@ function channel(): IpcChannel {
     send: (message, callback) => send(message, undefined, undefined, callback),
     on: (event: "message" | "disconnect", listener: (message: unknown) => void) =>
       process.on(event, listener),
-    off: (event: "message" | "disconnect", listener: (message: unknown) => void) =>
-      process.off(event, listener),
+    removeListener: (event: "message" | "disconnect", listener: (message: unknown) => void) =>
+      process.removeListener(event, listener),
+    disconnect: () => process.disconnect?.(),
   };
 }
 
@@ -65,52 +69,35 @@ export async function runCore(open: () => Promise<Monchu>): Promise<void> {
 
 /**
  * Serve a backend to the server over `link`: the core's host, and `/restart` and `/update` from any client handed to
- * the server, which replaces this core while every client keeps its socket, and `/reload` through the server. `close`
- * closes the backend, which closes the host first.
+ * the server, which replaces this core while every client keeps its socket. `close` closes the backend, which closes
+ * the host first.
  */
 export async function serveUpstream(
   backend: Monchu,
   link: Link,
 ): Promise<{ host: CoreHost; close: () => Promise<void> }> {
   const host = await openCoreHost(backend, link);
-  const server = host.hold(Server, {});
   // A person approved a restart: closing clears the model's restart request, as `/restart` always did.
   let restarting = false;
   const stop = backend.onRestartRequest(() => {
     restarting = true;
     void (async () => {
-      await server.ready;
-      if (server.variant !== "core") return;
-      // After `/update` the server installs first, and runs the new release.
-      const plan = backend.plannedUpdate;
-      await (plan === undefined ? server.replace() : server.update({ plan }));
+      const server = await host.get(Server, {}, context);
+      try {
+        // Granted to the core alone.
+        const { replace, update } = server;
+        if (replace === undefined || update === undefined) return;
+        // After `/update` the server installs first, and runs the new release.
+        const plan = backend.plannedUpdate;
+        await (plan === undefined ? replace(context) : update({ plan }, context));
+      } finally {
+        server.release();
+      }
     })().catch((error: unknown) =>
       backend.log.write("warn", "server.child", "restart failed", {
         reason: error instanceof Error ? error.message : String(error),
       }),
     );
-  });
-  // A reload runs across the server and this core, so both move to the new code version together.
-  const solo = backend.coordinateReloads(async (modules, signal) => {
-    let reloads;
-    try {
-      reloads = await host.get(Reloads, {}, { signal });
-    } catch (error) {
-      // A server started before hot reload doesn't serve it: it has to start again with the new code.
-      if (error instanceof ChordError && error.code !== "aborted")
-        throw new Error(
-          "This server predates hot reload: quit every client, then start Monchu again",
-          {
-            cause: error,
-          },
-        );
-      throw error;
-    }
-    try {
-      await host.root((ctx) => reloads.reload({ modules: [...modules] }, ctx), { signal });
-    } finally {
-      reloads.release();
-    }
   });
   let closing: Promise<void> | undefined;
   return {
@@ -118,8 +105,6 @@ export async function serveUpstream(
     close: () => {
       closing ??= (async () => {
         stop();
-        solo();
-        server.release();
         // The backend closes the host first, then its store.
         await (restarting ? backend.restart() : backend.close());
       })();

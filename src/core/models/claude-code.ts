@@ -89,10 +89,12 @@ const lazyQuery: ClaudeQuery = (input) => {
 };
 
 const oneMillion = new Set([
+  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-opus-5",
   "claude-opus-4-8",
   "claude-opus-4-7",
+  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
   "claude-sonnet-5",
 ]);
@@ -159,13 +161,11 @@ async function resolveExecutable(configured: string | undefined, home: string): 
       await access(path, process.platform === "win32" ? constants.F_OK : constants.X_OK);
       return path;
     } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          "code" in error &&
-          (error.code === "ENOENT" || error.code === "EACCES" || error.code === "ENOTDIR")
-        )
-      )
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "ENOENT" || error.code === "EACCES" || error.code === "ENOTDIR")
+      ))
         throw error;
     }
   }

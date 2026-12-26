@@ -1,5 +1,5 @@
 /**
- * The core as a child process of the server, through Chord's host manager: one core per home (a kernel lock the child
+ * The core as a child process of the server, through a host manager (`manager.ts`): one core per home (a kernel lock the child
  * takes before it opens the store), started when a client needs it, closed gracefully (the child runs Durable's
  * `close`), and only then killed if it hangs past the grace period.
  *
@@ -12,24 +12,22 @@
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
-import { ChordError, ipcLink, type Link } from "@earendil-works/chord";
+import { ChordError, type Link } from "@earendil-works/chord";
+import type { ServerStatus } from "../api/contract.ts";
+import type { CoreProcess } from "./host.ts";
 import {
   createHostManager,
   forkDriver,
-  type ControlMessage,
+  forkedInstance,
+  LOCK_ENV,
   type Driver,
   type Exit,
-} from "@earendil-works/chord/node";
-import type { ServerStatus } from "../api/contract.ts";
-import type { CoreProcess } from "./host.ts";
+} from "./manager.ts";
 
 /** One name per home, for the core's and the server's locks. */
 export function lockName(home: string, role: "core" | "server"): string {
   return `monchu-${role}-${createHash("sha256").update(resolve(home)).digest("hex").slice(0, 16)}`;
 }
-
-/** The variable Chord's `childControl().lock()` reads its lock name from. */
-const LOCK_ENV = "CHORD2_LOCK";
 
 /** What a core started again is told: a `Recovery` as JSON (see `readRecovery`). */
 const RECOVERY_ENV = "MONCHU_RECOVERY";
@@ -73,7 +71,7 @@ const TAIL_LINES = 12;
 const TAIL_CHARS = 1500;
 
 /**
- * Windows has no process groups, and a detached child there gets a console window of its own: Chord's fork driver does
+ * Windows has no process groups, and a detached child there gets a console window of its own: the fork driver does
  * both. This one forks the child hidden and attached, the same way otherwise; the child closes itself when its parent
  * goes (see `child.ts`), which is what the group kill is for elsewhere.
  */
@@ -88,48 +86,19 @@ function windowsDriver(options: {
     spawn() {
       const child = fork(options.entry, [...options.args], {
         env: { ...process.env, ...options.env, [LOCK_ENV]: options.lock },
+        serialization: "advanced",
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,
       });
-      // Mirrored, as Chord's fork driver does with a tap.
+      // Mirrored, as the fork driver does with a tap.
       for (const stream of ["stdout", "stderr"] as const)
         child[stream]?.on("data", (chunk: Buffer) => {
           options.onOutput(stream, chunk);
           process[stream].write(chunk);
         });
-      const listeners = new Set<(message: ControlMessage) => void>();
-      child.on("message", (message: unknown) => {
-        const control =
-          typeof message === "object" && message !== null && "chord2control" in message
-            ? message.chord2control
-            : undefined;
-        if (isControl(control)) for (const listener of listeners) listener(control);
-      });
-      return {
-        pid: child.pid ?? -1,
-        link: ipcLink(child),
-        exited: new Promise<Exit>((done) =>
-          child.once("exit", (code, signal) => done({ code, signal })),
-        ),
-        send: (message) => {
-          // A child that exited before the channel said so fails the write: its exit is what counts.
-          if (child.connected) child.send({ chord2control: message }, () => {});
-        },
-        killTree: () => child.kill(),
-        onControl: (listener) => listeners.add(listener),
-      };
+      return forkedInstance(child, () => child.kill());
     },
   };
-}
-
-function isControl(value: unknown): value is ControlMessage {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "type" in value &&
-    typeof value.type === "string" &&
-    ["init", "ready", "fatal", "shutdown", "status"].includes(value.type)
-  );
 }
 
 /** A moment for a dead child's last output to arrive. */

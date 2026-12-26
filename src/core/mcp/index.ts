@@ -169,7 +169,16 @@ function content(blocks: unknown): McpContent[] {
 function httpTransport(inner: StreamableHTTPClientTransport): Transport {
   const transport: Transport = {
     start: () => inner.start(),
-    send: (message, options) => inner.send(message, options),
+    // Only what the HTTP transport reads, with absent options left out rather than undefined.
+    send: (message, options) =>
+      inner.send(message, {
+        ...(options?.resumptionToken === undefined
+          ? {}
+          : { resumptionToken: options.resumptionToken }),
+        ...(options?.onresumptiontoken === undefined
+          ? {}
+          : { onresumptiontoken: options.onresumptiontoken }),
+      }),
     close: () => inner.close(),
     setProtocolVersion: (version) => inner.setProtocolVersion(version),
   };

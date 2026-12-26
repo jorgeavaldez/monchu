@@ -3,7 +3,14 @@
  * WebSocket. The caller only dials a link; this connects a Chord client host over it, follows drops, and redials,
  * quickly at first. A reconnect re-holds every reference over the new link.
  */
-import { createHost, type Link } from "@earendil-works/chord";
+import {
+  createHost,
+  isChordError,
+  TellingLink,
+  type HostError,
+  type Link,
+} from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { retry, Wake } from "./awake.ts";
 import type { Principal } from "./contract.ts";
 import { RemoteClient } from "./remote.ts";
@@ -24,12 +31,16 @@ export async function connectRemote(
 ): Promise<{ client: RemoteClient; close: () => Promise<void>; wake: () => void } | undefined> {
   let link = await dial();
   if (link === undefined) return undefined;
+  const context = BACKGROUND_CONTEXT;
+  /** Set when the core refused this client's link protocol: its next close is that, not a drop. */
+  let refused = false;
   const host = createHost<Principal>({
-    name: "client",
-    kind: "client",
-    self: { kind: "core" },
-    onError: () => {},
+    onError: (error: HostError) => {
+      if (error.kind === "protocol_error" && String(errorText(error.error)).includes("protocol"))
+        refused = true;
+    },
   });
+  await host.load([], context);
   let closing = false;
   let reconnecting = false;
   let client: RemoteClient | undefined;
@@ -37,23 +48,21 @@ export async function connectRemote(
   /** Connect over `next`; the promise rejects once it closes, with `OUTDATED_CORE` for another protocol. */
   const use = (next: Link) => {
     link = next;
-    let outdated = false;
-    const closed = new Promise<never>((_resolve, reject) =>
-      next.onClose((reason) => {
-        if (reason.startsWith("protocol-version")) outdated = true;
-        reject(new Error(outdated ? OUTDATED_CORE : "Connection to Monchu lost"));
-        if (link === next && !outdated) void lost();
-      }),
-    );
+    refused = false;
+    const closed = Promise.withResolvers<never>();
+    const told = () => {
+      client?.linkDropped();
+      closed.reject(new Error(refused ? OUTDATED_CORE : "Connection to Monchu lost"));
+      if (link === next && !refused) void lost();
+    };
     // The first failure is the caller's to read; later ones only end a wait.
-    closed.catch(() => {});
-    host.connect(next, {
-      principal: { kind: "core" },
-      onProtocolMismatch: () => {
-        outdated = true;
-      },
-    });
-    return closed;
+    closed.promise.catch(() => {});
+    host.connect(
+      new TellingLink(next, { linkLost: told, linkClosed: told }),
+      { principal: { kind: "server" } },
+      context,
+    );
+    return closed.promise;
   };
   const lost = async () => {
     if (closing || reconnecting || client === undefined) return;
@@ -67,7 +76,8 @@ export async function connectRemote(
   const reconnect = async (current: RemoteClient) => {
     const answered = await retry(
       async () => {
-        const next = await dial();
+        // A dial that fails is a try that found nothing.
+        const next = await dial().catch(() => undefined);
         if (next === undefined) return false;
         try {
           // The client tells its own reconnect once the session answers again.
@@ -93,8 +103,9 @@ export async function connectRemote(
     client = await Promise.race([closed, opening]);
   } catch (error) {
     link.close();
-    await host.close();
-    throw error;
+    await host.close(context);
+    // A core on newer contracts refuses this client's first reference: only the client's new code helps.
+    throw isChordError(error, "contract_mismatch") ? new Error(OUTDATED_CORE) : error;
   }
   if (options.onReconnect !== undefined) client.onReconnect(options.onReconnect);
   return {
@@ -104,7 +115,12 @@ export async function connectRemote(
       closing = true;
       client?.close();
       link?.close();
-      await host.close();
+      await host.close(context);
     },
   };
+}
+
+/** A host error's message. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

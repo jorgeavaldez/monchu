@@ -5,7 +5,6 @@
  * once at open. A tool call that changed the home gets the problems in its own result; the agent that made it is sent
  * back once at its final answer while they last; the front hears of problems no agent owns, and when they are gone.
  */
-import type { Context } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai";
 import {
   defineExtension,
@@ -27,6 +26,7 @@ import { reservedTasks, type Plugins } from "./plugins.ts";
 import type { Vault } from "./secrets/vault.ts";
 import { createPiTools } from "./tools/pi-tools.ts";
 import type { FffFinders } from "./tools/fff.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 /** Home files Monchu loads; `skills/` and `plugins/` are walked. */
 const FILES = ["config.json", "mcp.json", "mcp.local.json", "plugins.local.json"];
@@ -374,7 +374,7 @@ export function createHomeCheck(check: HomeCheck) {
       hook(GenerationTask, {
         onYield: async (_answer, api, _context: Context) => {
           const text = await check.onYield(api.conversationId);
-          return text === undefined ? undefined : { continue: text };
+          return text === undefined ? undefined : { kind: "continue" as const, continue: text };
         },
       }),
     ],

@@ -6,7 +6,7 @@
  * server, workers, jobs, secrets, roots, `/reload` and `/restart`, and the terminal. CI runs it on this checkout and on
  * the installed release tarball (`MONCHU_E2E_ENTRY`). A new surface, tool or plugin gets a step here.
  */
-import { Type, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
+import { type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -32,6 +32,7 @@ import {
   waitFor,
   type EntryRun,
 } from "./support.ts";
+import { Type } from "typebox";
 
 /** A home plugin with every kind of thing a plugin adds; `version` tells its copies apart across a reload. */
 const probe = (version: string) => `import { defineTool, Type } from "monchu/plugin";

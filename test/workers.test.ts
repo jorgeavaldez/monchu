@@ -92,7 +92,7 @@ function workerRevisions(directory: string) {
         FROM document_revisions AS r JOIN documents AS d ON d.id = r.document_id
         WHERE d.kind = ? ORDER BY r.seq`,
       )
-      .all(JSON.stringify("monchu.workers"));
+      .all("monchu.workers");
   } finally {
     database.close();
   }

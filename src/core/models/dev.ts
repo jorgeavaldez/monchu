@@ -1,4 +1,3 @@
-import { isJsonValue, type JsonValue } from "@earendil-works/chord";
 import {
   createProvider,
   fauxAssistantMessage,
@@ -8,6 +7,7 @@ import {
   type ClassifierChoiceAnswer,
   type Provider,
 } from "@earendil-works/pi-ai";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 
 /** A reply with every kind of markdown the clients render, for checking how they draw it. */
 const MARKDOWN = [

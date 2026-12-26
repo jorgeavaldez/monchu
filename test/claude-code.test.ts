@@ -3,7 +3,6 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
   isRetryableAssistantError,
-  Type,
   type Message,
 } from "@earendil-works/pi-ai";
 import { CompactionEntry } from "@earendil-works/pi-durable";
@@ -35,6 +34,7 @@ import {
   waitFor,
   front,
 } from "./support.ts";
+import { Type } from "typebox";
 
 afterEach(cleanup);
 

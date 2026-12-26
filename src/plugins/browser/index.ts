@@ -1,7 +1,7 @@
 // The bundled browser plugin: the agent-browser CLI as one deferred tool.
-import type { Context } from "@earendil-works/chord";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { definePlugin, defineTool, Type, type PluginApi } from "../../plugin.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 /** Durable's default tool output limits, which its shell tools also spill at. */
 const SPILL = { afterBytes: 50 * 1024, afterLines: 2000 };

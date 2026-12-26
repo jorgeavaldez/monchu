@@ -95,11 +95,11 @@ describe("Monchu models", () => {
     const claude = await configuredRoles(models, config);
     expect(claude.config.front).toMatchObject({
       provider: "claude-code",
-      modelId: "claude-sonnet-5-5",
+      modelId: "claude-sonnet-5-6",
     });
     expect(claude.config.worker).toMatchObject({
       provider: "claude-code",
-      modelId: "claude-opus-5-5",
+      modelId: "claude-opus-5-6",
     });
     expect(claude.warnings).toEqual([]);
     // A role config.json sets stays as written.

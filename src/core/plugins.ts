@@ -9,8 +9,7 @@
  * fresh copy of a plugin's files only when one of them changed, and resolves its imports of Monchu's own packages to
  * the copies Monchu runs. Plugins are trusted code in Monchu's process, not a sandbox.
  */
-import { isJsonValue, type Context, type JsonValue } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels, type MutableModels, type Provider } from "@earendil-works/pi-ai";
 import {
   CompactionTask,
@@ -62,6 +61,7 @@ import { durableHooks, durableTool, rootUi, type Guard } from "./plugin-shapes.t
 import { fillPlaceholders, redacting } from "./secrets/tool.ts";
 import type { Vault } from "./secrets/vault.ts";
 import { PLUGIN_PREFIX, type ToolGroup } from "./tools/tool-search.ts";
+import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
 
 const NAME = /^[a-z][a-z0-9-]{0,47}$/;
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;

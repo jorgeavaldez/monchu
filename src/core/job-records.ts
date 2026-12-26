@@ -44,6 +44,8 @@ export type Job = {
   taskId: TaskId;
   /** Set by `run_now`; the runner clears it when it runs. */
   runNow?: true;
+  /** Controls of a scheduled job so far, which name the key its runner sleeps on (`wakeKey`). */
+  controls?: number;
   nextAt?: number;
   lastRunAt?: number;
   runs: number;

@@ -107,7 +107,7 @@ describe("config", () => {
   it("defaults every role when the file is missing", async () => {
     expect(await loadConfig(await home())).toEqual({
       front: { provider: "openai-codex", modelId: "gpt-6-luna", thinkingLevel: "low" },
-      worker: { provider: "openai-codex", modelId: "gpt-6.1-sol", thinkingLevel: "high" },
+      worker: { provider: "openai-codex", modelId: "gpt-6.2-sol", thinkingLevel: "high" },
       profiles: {},
       plugins: {},
       settings: {},

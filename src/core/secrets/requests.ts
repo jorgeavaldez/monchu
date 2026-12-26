@@ -3,11 +3,11 @@
  * (a name, a reason, who asked) in the store-wide `monchu.secrets` document; its answer tells every conversation that
  * waits for it with a follow-up notice, so asking never blocks a turn and nothing in a prompt prefix changes.
  */
-import type { Context } from "@earendil-works/chord";
 import { defineDoc, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { systemNoticeText } from "../../api/notices.ts";
 import { messageWorker, parentOf, WorkersDoc } from "../agents/workers.ts";
 import type { SecretInfo, SecretKind } from "./vault.ts";
+import type { Context } from "@earendil-works/chord/context";
 
 type SecretRequest = {
   id: number;

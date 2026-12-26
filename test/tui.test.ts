@@ -27,6 +27,7 @@ import {
   setup,
   textOf,
   waitFor,
+  viewState,
 } from "./support.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -297,7 +298,7 @@ describe("committed Durable presentation", () => {
       ]),
     );
     const { harness, root } = await open(value);
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     initTheme("dark");
     const screen = new VirtualTerminal(40, 20);
     const ui = new MonchuTui(screen, value.directory, {
@@ -377,7 +378,7 @@ describe("committed Durable presentation", () => {
         abort: () => {},
         exit: () => {},
       });
-      const state = await root.viewState(context);
+      const state = await viewState(root, context);
       const stop = state.subscribe((view) => ui.apply(view));
       try {
         ui.start();
@@ -414,7 +415,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     try {
       ui.start();
       await (
@@ -466,7 +467,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     const stop = state.subscribe((view) => ui.apply(view));
     const viewport = async () => {
       ui.ui.renderNow();
@@ -522,7 +523,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     const stop = state.subscribe((view) => ui.apply(view));
     const viewport = async () => {
       ui.ui.renderNow();
@@ -609,7 +610,7 @@ describe("committed Durable presentation", () => {
         abort: () => {},
         exit: () => {},
       });
-      const state = await root.viewState(context);
+      const state = await viewState(root, context);
       const stop = state.subscribe((view) => ui.apply(view));
       const viewport = async () => {
         ui.ui.renderNow();
@@ -728,7 +729,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     const viewport = async () => {
       ui.ui.renderNow();
       return screen.flushAndGetViewport();
@@ -801,7 +802,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     const stop = state.subscribe((view) => ui.apply(view));
     const viewport = async () => {
       ui.ui.renderNow();
@@ -894,7 +895,7 @@ describe("committed Durable presentation", () => {
     const muted = await probe(theme.fg("muted", "x"));
     // The committed view once, as the app's subscription delivers it.
     const snapshot = async (conversation: typeof root) => {
-      const state = await conversation.viewState(context);
+      const state = await viewState(conversation, context);
       const view = state.value;
       state.dispose();
       return view;
@@ -990,7 +991,7 @@ describe("committed Durable presentation", () => {
       const purple = theme.fg("borderAccent", "│");
       const gray = theme.fg("borderMuted", "│");
       const text = Array.from({ length: 6 }, (_, index) => `report line ${index + 1}`).join("\n\n");
-      const padding = (lines: string[]) => {
+      const padding = (lines: readonly string[]) => {
         const blank = lines.map(
           (line) => stripTerminalSequences(line).replace("│", "").trim() === "",
         );
@@ -1068,7 +1069,7 @@ describe("committed Durable presentation", () => {
       abort: () => {},
       exit: () => {},
     });
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     const stop = state.subscribe((view) => ui.apply(view));
     const running = () => presentation(state.value).output.some((tool) => tool.name === "bash");
     try {
@@ -1100,11 +1101,14 @@ describe("committed Durable presentation", () => {
   it("maps a committed retry without treating it as an answer", async () => {
     const value = await setup();
     const { harness, root } = await open(value);
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     try {
       await root.commit(async (tx) => {
         const live = await tx.doc(LiveDoc, root.id);
-        live.generation = { attempt: 2, retry: { at: Date.now(), error: "provider unavailable" } };
+        live.generation = {
+          attempt: 2,
+          retry: { from: Date.now(), at: Date.now(), error: "provider unavailable" },
+        };
       }, context);
       expect(presentation(state.value)).toMatchObject({
         status: "Retrying (attempt 3): provider unavailable",

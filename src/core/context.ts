@@ -49,6 +49,9 @@ export function harnessSettings(current: {
     get followUpMode() {
       return current.settings.followUpMode;
     },
+    // Worker deliveries and plugins' tasks wait inside a phase for as long as a run takes, and a task cut off that
+    // many times in a row would end: no crash count ends one. The server's supervisor bounds a core that keeps crashing.
+    restartLimit: Number.POSITIVE_INFINITY,
   };
 }
 
@@ -95,7 +98,7 @@ export function createContext(
             // context once the summary is placed. The cap waits for the run's final answer instead.
             if ((await api.snapshot(LiveDoc, api.conversationId, context))?.run !== undefined)
               return compaction.instructions?.startsWith(CAP_COMPACTION)
-                ? { decline: true }
+                ? { kind: "decline" as const }
                 : undefined;
             const provider = await api.snapshot(ProviderDoc, api.conversationId, context);
             if (provider !== undefined) cleanupSessionResources(provider.sessionId);

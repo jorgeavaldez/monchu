@@ -1,5 +1,4 @@
 import { fauxAssistantMessage, fauxToolCall, type ImageContent } from "@earendil-works/pi-ai";
-import type { JsonValue } from "@earendil-works/chord";
 import { AssistantEntry, ToolResultEntry, type JsonObject } from "@earendil-works/pi-durable";
 import { visibleWidth, setCapabilityOverrides } from "@earendil-works/pi-tui";
 import { writeFile } from "node:fs/promises";
@@ -7,8 +6,9 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { MonchuTui } from "../src/tui/view.ts";
 import { initTheme } from "../src/tui/theme/theme.ts";
-import { cleanup, context, open, setup } from "./support.ts";
+import { cleanup, context, open, setup, viewState } from "./support.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
 
 afterEach(cleanup);
 
@@ -144,7 +144,7 @@ it.each([
     const value = await setup();
     await writeFile(join(value.directory, "fixture.ts"), "PRIVATE DISK CONTENT");
     const { harness, root } = await open(value);
-    const state = await root.viewState(context);
+    const state = await viewState(root, context);
     initTheme(theme);
     setCapabilityOverrides({ images: null });
     const screen = new VirtualTerminal(columns, 80);

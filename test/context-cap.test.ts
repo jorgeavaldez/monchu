@@ -39,7 +39,11 @@ describe("context cap", () => {
         (error) => reports.push(error),
         context,
       );
-      const stop = harness.subscribeCommits((publication) => cap.observe(publication));
+      const observation = harness.observeCommits({
+        advance: (publication) => cap.observe(publication),
+        end: () => {},
+      });
+      const stop = () => observation.detach();
       const command = autoCompactCommand(
         () => true,
         () => "40% of 1M windows",
@@ -97,8 +101,8 @@ describe("context cap", () => {
   );
 
   it("never compacts into a running turn: it summarizes only while idle, and a run keeps one context", async () => {
-    // The faux model reports each prompt token twice, as input and as a cache write: 220000 characters take this one
-    // past 40% of the window (80000) and stay short of where Durable compacts on its own (about 150000).
+    // The faux model counts about four characters a token: 360000 characters take this one past 40% of the window
+    // (80000) and stay short of where Durable compacts on its own (about 150000).
     const value = await setup({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
     // Monchu's compaction hook, which declines the cap's compaction once a run has started.
     value.registry.install(createContext(value.directory, {}).extension);
@@ -142,10 +146,14 @@ describe("context cap", () => {
       (error) => value.reports.push(error),
       context,
     );
-    const stop = harness.subscribeCommits((publication) => cap.observe(publication));
+    const observation = harness.observeCommits({
+      advance: (publication) => cap.observe(publication),
+      end: () => {},
+    });
+    const stop = () => observation.detach();
     await (await root.submit({ type: "input", content: "ask 1" }, context)).wait(context);
     const big = await root.submit(
-      { type: "input", content: `ask 2 ${"y".repeat(55_000 * 4)}` },
+      { type: "input", content: `ask 2 ${"y".repeat(360_000)}` },
       context,
     );
     await waitFor(

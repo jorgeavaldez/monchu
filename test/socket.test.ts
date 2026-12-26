@@ -6,7 +6,17 @@ import { Monchu } from "../src/core/backend.ts";
 import { ingress, openCoreHost } from "../src/server/host.ts";
 import { attachSocket, serveSocket, socketPath } from "../src/server/socket.ts";
 import { presentation } from "../src/ui/state.ts";
-import { cleanup, fauxRole, prepareHome, route, setup, textOf, waitFor, front } from "./support.ts";
+import {
+  cleanup,
+  fauxRole,
+  prepareHome,
+  route,
+  setup,
+  textOf,
+  waitFor,
+  front,
+  context,
+} from "./support.ts";
 
 afterEach(cleanup);
 
@@ -141,7 +151,7 @@ describe("local socket", () => {
     } finally {
       await attached?.close();
       await server.close();
-      await host.close();
+      await host.close(context);
       await backend.close();
     }
   }, 30_000);

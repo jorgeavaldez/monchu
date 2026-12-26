@@ -1,18 +1,15 @@
 /**
  * The core's half of the wire, as a Chord facet: the factories of the contracts in `src/api/contract.ts`. Objects are
- * per connection (`principalKey`), so the views a client opens and the logins it starts are its own. The backend comes
- * from the host's `Core` object; values it keeps current reach cells through listeners, so they survive a reload.
+ * per connection (`principalKey`), so the views a client opens and the logins it starts are their own. The backend
+ * comes from the `Core` registry; values it keeps current reach state members through followed sources.
  */
-import {
-  copyJson,
-  defineFacet,
-  type Cell,
-  type ImplementationOf,
-  type Self,
-} from "@earendil-works/chord";
+import { allow, constant, defineFacet, type Self, type Watchable } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import { diffRevisions } from "@earendil-works/chord/delta";
+import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { AuthPrompt } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
-import type { ConversationView, WatchHandle } from "@earendil-works/pi-durable";
+import type { ConversationView } from "@earendil-works/pi-durable";
 import type { ClientNotice, InboxItem, RootSummary } from "../api/client.ts";
 import { Type, type TUnsafe } from "typebox";
 import { Check } from "typebox/value";
@@ -23,12 +20,13 @@ import {
   type Hello,
   type LoginPrompt,
   type LoginState,
+  principalKey,
   type Principal,
   type Reports,
 } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
 import { Front } from "../core/front.ts";
-import { Core, type HeldLogin, type LoginOwner } from "./core.ts";
+import { Core, type CoreValue, type HeldLogin, type LoginOwner } from "./core.ts";
 import type { JobsState } from "../core/job-records.ts";
 import type { SecretsState } from "../core/secrets/requests.ts";
 import type { DraftsState } from "../core/drafts.ts";
@@ -37,8 +35,8 @@ import type { PinsState } from "../core/pins.ts";
 /** A value of the core's, typed and not checked. */
 const any = <T>(): TUnsafe<T> => Type.Unsafe<T>(Type.Unknown());
 
-/** A JSON copy cells own: core values stay the core's, and undefined properties drop as in JSON. */
-function json<T>(value: T): T {
+/** A JSON copy state members own: core values stay the core's, and undefined properties drop as in JSON. */
+function json<T>(value: T): T & JsonValue {
   const copy = copyJson(value, { omitUndefinedProperties: true });
   // The core's own values: the check only types the copy.
   if (!Check(any<T>(), copy)) throw new Error("Not a JSON value");
@@ -71,28 +69,53 @@ class Latest<T> {
 }
 
 /**
- * A cell fed by a backend subscription: `follow` gets a setter and returns its stop function. The subscription is a
- * resource and the cell's listener is kept, so a reload doesn't subscribe again.
+ * A state member fed by a backend subscription: `follow` gets a setter and returns its stop function. Each new value
+ * goes out as the changes from the last one, as a replacement would send it whole.
  */
 function fed<T>(
   self: Self<Principal>,
-  name: string,
   initial: () => Promise<T>,
   follow: (set: (value: T) => void, first: T) => Promise<() => void> | (() => void),
-): Cell<T> {
-  const source = self.resource(name, {
-    version: 1,
-    open: () =>
-      initial().then(async (first) => {
-        const latest = new Latest(json(first));
-        latest.stop = await follow((value) => latest.set(json(value)), latest.value);
-        return latest;
-      }),
-    close: (latest) => latest.stop(),
+): Watchable<T> {
+  return self.follow<T>(async (observer, context) => {
+    const first = json(await initial());
+    let last: JsonValue = first;
+    const stop = await follow((value) => {
+      const next = json(value);
+      const ops = diffRevisions(last, next);
+      last = next;
+      if (ops.length > 0)
+        observer.advance({ kind: "value", value: next, ops, retired: false }, context);
+    }, first);
+    return { value: first, detach: () => stop() };
   });
-  const cell = self.state(name, any<T>(), { init: () => source.value.value });
-  self.on(name, source, (value, ctx) => cell.replace(ctx, value, { diff: true }));
-  return cell;
+}
+
+/** A followed source of `latest`: its value now, then each new one, until the object ends. */
+function latestOf<T>(self: Self<Principal>, latest: () => Latest<T>): Watchable<T> {
+  return self.follow<T>(async (observer, context) => {
+    const source = latest();
+    const first = json(source.value);
+    let last: JsonValue = first;
+    let started = false;
+    const stop = source.subscribe((value) => {
+      // `subscribe` hears the current value at once: it is the first value.
+      if (!started) return;
+      const next = json(value);
+      const ops = diffRevisions(last, next);
+      last = next;
+      if (ops.length > 0)
+        observer.advance({ kind: "value", value: next, ops, retired: false }, context);
+    });
+    started = true;
+    return { value: first, detach: () => stop() };
+  });
+}
+
+/** A method's answer when it has none to give. */
+async function done(work: unknown): Promise<null> {
+  await work;
+  return null;
 }
 
 function hello(backend: Monchu): Hello {
@@ -152,13 +175,24 @@ type Run = HeldLogin;
 class Logins extends Latest<Record<string, LoginState>> implements LoginOwner {
   private readonly runs = new Map<string, Run>();
   private readonly person: boolean;
+  /** The connection these logins are of: a reload's new attempt of its session takes back what the old one held. */
+  private readonly connection: string;
   /** Logins whose connection dropped, by id, until their client resumes them or they expire; the host keeps them. */
   private readonly parked: Map<string, Run>;
 
-  constructor(person: boolean, parked: Map<string, Run>) {
+  constructor(person: boolean, connection: string, parked: Map<string, Run>) {
     super({});
     this.person = person;
+    this.connection = connection;
     this.parked = parked;
+    // Deleting the entry being visited is safe: a Map iterator goes on with the next.
+    for (const run of parked.values())
+      if (run.connection === connection && run.person === person) {
+        parked.delete(run.id);
+        clearTimeout(run.timer);
+        run.timer = undefined;
+        this.take(run);
+      }
   }
 
   show(run: Run): void {
@@ -191,6 +225,7 @@ class Logins extends Latest<Record<string, LoginState>> implements LoginOwner {
     const run: Run = {
       id,
       person: this.person,
+      connection: this.connection,
       owner: undefined,
       state: { id, prompt: null, events: [], done: null },
       controller,
@@ -263,12 +298,15 @@ class Logins extends Latest<Record<string, LoginState>> implements LoginOwner {
     this.take(run);
   }
 
-  /** The connection is gone: finished logins go with it, the others wait for the client to resume them. */
-  close(): void {
+  /**
+   * The connection is gone: finished logins go with it, the others wait for the client to resume them. A reload's
+   * restart parks every one, finished too, for the session's next attempt on the same connection to take back.
+   */
+  close(reload: boolean): void {
     for (const run of this.runs.values()) {
       clearTimeout(run.timer);
       run.owner = undefined;
-      if (run.state.done !== null) continue;
+      if (run.state.done !== null && !reload) continue;
       this.parked.set(run.id, run);
       run.timer = setTimeout(() => {
         this.parked.delete(run.id);
@@ -280,12 +318,14 @@ class Logins extends Latest<Record<string, LoginState>> implements LoginOwner {
   }
 }
 
-/** The backend, once the object is live. */
-function backendOf(core: { monchu: Monchu | undefined }): Monchu {
-  const backend = core.monchu;
-  if (backend === undefined) throw new Error("Monchu's core is not open");
-  return backend;
+/** The backend, read at use. */
+function coreOf(core: { readonly value: CoreValue | undefined }): CoreValue {
+  const value = core.value;
+  if (value === undefined) throw new Error("Monchu's core is not open");
+  return value;
 }
+
+const backendOf = (core: { readonly value: CoreValue | undefined }): Monchu => coreOf(core).monchu;
 
 /**
  * Each root's front, from this copy of the code: a reload's new copy builds new ones, so edits to `front.ts` and what
@@ -307,36 +347,27 @@ function frontOf(backend: Monchu, root: string): Front {
   return front;
 }
 
-/** A Durable watch as the event source of its frames' values. */
-const frames = <T>(handle: WatchHandle<T>) => ({
-  subscribe(listener: (value: T) => void): () => void {
-    handle.start(async (value) => {
-      listener(value);
-    });
-    return () => {};
-  },
-});
+/** Whether a principal is a person, or the core's and the server's own code: only a service login is not. */
+const isPerson = (principal: Principal) => principal.kind !== "client" || principal.person;
 
-export default defineFacet<Principal>(
-  (api) => {
-    api.serve(Session, (_input, principal, self) => {
-      const core = self.get(Core, {});
+export default defineFacet<Principal>((api) => {
+  api.serve(
+    Session,
+    (_params, principal, _admitted, self) => {
+      const core = self.registry(Core);
       const monchu = () => backendOf(core);
       const helloState = fed(
         self,
-        "hello",
         async () => hello(monchu()),
         (set) => monchu().onReload(() => set(hello(monchu()))),
       );
       const releaseState = fed(
         self,
-        "releaseState",
         async () => monchu().release,
         (set) => monchu().onRelease(set),
       );
       const reports = fed<Reports>(
         self,
-        "reports",
         async () => ({ recent: [] }),
         (set, first) => {
           let current = first;
@@ -349,7 +380,6 @@ export default defineFacet<Principal>(
       );
       const roots = fed<RootSummary[]>(
         self,
-        "roots",
         async () => [],
         (set) => monchu().watchRoots((items) => set([...items])),
       );
@@ -361,47 +391,37 @@ export default defineFacet<Principal>(
       // Every change, not only events: a run whose output didn't change moves only the counts.
       const jobsState = fed(
         self,
-        "jobsState",
         async () => jobState(await monchu().jobs()),
         (set) => monchu().watchJobs((next) => set(jobState(next))),
       );
       const secrets = fed<SecretsState>(
         self,
-        "secrets",
         async () => ({ secrets: [], requests: [] }),
         (set) => monchu().watchSecrets(set),
       );
       const drafts = fed<DraftsState>(
         self,
-        "drafts",
         async () => ({ drafts: [], next: 1 }),
         (set) => monchu().watchDrafts(set),
       );
       const pins = fed<PinsState>(
         self,
-        "pins",
         async () => ({ items: [] }),
         (set) => monchu().watchPins(set),
       );
-      // A leaked service token must never enter, read back or remove a secret: its variant has none of these either.
-      const person = () => {
-        if (principal.kind === "client" && !principal.person)
-          throw new Error("Only a person's login can change secrets, not a service token");
+      // A leaked service token must never enter, read back or remove a secret, nor swap the code that runs: its
+      // reference has none of these methods, and they check it again.
+      const person = (what: string) => {
+        if (!isPerson(principal))
+          throw new Error(`Only a person's login can ${what}, not a service token`);
       };
-      const runs = self.resource("logins", {
-        version: 1,
-        open: () => {
-          if (core.parked === undefined) throw new Error("Monchu's core is not open");
-          return new Logins(principal.kind !== "client" || principal.person, core.parked);
-        },
-        close: (logins) => logins.close(),
-      });
-      const logins = self.state("logins", any<Record<string, LoginState>>(), {});
-      self.on("logins", runs, (value, ctx) => logins.replace(ctx, value, { diff: true }));
-
+      const runs = self.open(
+        async () => new Logins(isPerson(principal), principalKey(principal), coreOf(core).parked),
+        (logins, reason) => logins.close(reason.kind === "reload"),
+      );
+      const logins = latestOf(self, () => runs.value);
       const start = (run: LoginRun) => runs.value.start(run);
-      const owner: Extract<ImplementationOf<typeof Session, Principal>, { variant: "owner" }> = {
-        variant: "owner",
+      return {
         hello: helloState,
         releaseState,
         reports,
@@ -412,33 +432,37 @@ export default defineFacet<Principal>(
         drafts,
         pins,
         setSecret: async ({ input }) => {
-          person();
-          await monchu().setSecret(input);
+          person("change secrets");
+          return done(monchu().setSecret(input));
         },
         deleteSecret: async ({ name }) => {
-          person();
-          await monchu().deleteSecret(name);
+          person("change secrets");
+          return done(monchu().deleteSecret(name));
         },
         declineSecret: async ({ name }) => {
-          person();
-          await monchu().declineSecret(name);
+          person("change secrets");
+          return done(monchu().declineSecret(name));
         },
-        saveDraft: ({ text }) => monchu().saveDraft(text),
+        update: async ({ release }) => {
+          person("update Monchu");
+          return done(monchu().update(release));
+        },
+        saveDraft: ({ text }) => done(monchu().saveDraft(text)),
         takeDraft: ({ id }) => monchu().takeDraft(id),
-        unpinMessage: ({ code }) => monchu().unpinMessage(code),
+        unpinMessage: ({ code }) => done(monchu().unpinMessage(code)),
         skillInput: ({ name, text }) => monchu().skillInput(name, text),
         pushKey: () => monchu().pushKey(),
-        pushSubscribe: ({ subscription }) => monchu().pushSubscribe(subscription),
+        pushSubscribe: ({ subscription }) => done(monchu().pushSubscribe(subscription)),
         pushKinds: ({ endpoint }) => monchu().pushKinds(endpoint),
         findRoot: ({ prefix }) => monchu().findRoot(prefix),
         currentRoot: () => monchu().currentRoot(),
         createRoot: ({ requestId }) => monchu().createRoot(requestId),
-        renameRoot: ({ root, label }) => monchu().renameRoot(root, label),
-        archiveRoot: ({ root, archived }) => monchu().archiveRoot(root, archived),
+        renameRoot: ({ root, label }) => done(monchu().renameRoot(root, label)),
+        archiveRoot: ({ root, archived }) => done(monchu().archiveRoot(root, archived)),
         jobs: () => monchu().jobs(),
         controlJob: ({ name, action }) => monchu().controlJob(name, action),
         roleChoice: ({ role }) => monchu().roleChoice(role),
-        saveDefault: ({ role, pick }) => monchu().saveDefault(role, pick),
+        saveDefault: ({ role, pick }) => done(monchu().saveDefault(role, pick)),
         loginNeeds: () => monchu().loginNeeds(),
         mcpServers: () => monchu().mcpServers(),
         mcpLogout: ({ name }) => monchu().mcpLogout(name),
@@ -446,15 +470,9 @@ export default defineFacet<Principal>(
         mcpReconnect: () => monchu().mcpReconnect(),
         reload: async () => [...(await monchu().reload())],
         logs: ({ query }) => monchu().logs(query),
-        record: ({ scope, body, attributes }) => monchu().record(scope, body, attributes),
-        restart: () => monchu().requestRestart(),
-        update: async ({ release }) => {
-          // A leaked service token must never swap the code that runs: its variant has no `update` either.
-          if (principal.kind === "client" && !principal.person)
-            throw new Error("Only a person's login can update Monchu, not a service token");
-          await monchu().update(release);
-        },
-        login: ({ provider, auth }) =>
+        record: ({ scope, body, attributes }) => done(monchu().record(scope, body, attributes)),
+        restart: () => done(monchu().requestRestart()),
+        login: async ({ provider, auth }) =>
           start(async (update, ask, signal) => {
             await monchu().login(provider, auth, {
               signal,
@@ -464,7 +482,7 @@ export default defineFacet<Principal>(
             });
             return `logged in · ${provider}`;
           }),
-        mcpLogin: ({ server, redirect }) =>
+        mcpLogin: async ({ server, redirect }) =>
           start((update, ask, signal) =>
             monchu().mcpLogin(
               server,
@@ -488,94 +506,73 @@ export default defineFacet<Principal>(
               signal,
             ),
           ),
-        loginResume: ({ login }) => runs.value.resume(login),
-        loginAnswer: ({ login, prompt, value }) => runs.value.answer(login, prompt, value),
-        loginCancel: ({ login }) => runs.value.cancel(login),
+        loginResume: async ({ login }) => done(runs.value.resume(login)),
+        loginAnswer: async ({ login, prompt, value }) =>
+          done(runs.value.answer(login, prompt, value)),
+        loginCancel: async ({ login }) => done(runs.value.cancel(login)),
       };
-      if (principal.kind !== "client" || principal.person) return owner;
-      const {
-        update: _update,
-        setSecret: _setSecret,
-        deleteSecret: _deleteSecret,
-        declineSecret: _declineSecret,
-        variant: _variant,
-        ...service
-      } = owner;
-      return { ...service, variant: "service" };
-    });
+    },
+    {
+      admit: (_params, principal) =>
+        constant(allow(isPerson(principal) ? { granted: ["owner"] } : {})),
+    },
+  );
 
-    api.serve(Root, ({ root }, principal, self) => {
-      const core = self.get(Core, {});
-      const front = () => frontOf(backendOf(core), root);
-      const notices = fed<ClientNotice[]>(
-        self,
-        "notices",
-        async () => [],
-        (set) => front().watchNotices((items) => set([...items])),
-      );
-      const inbox = fed<InboxItem[]>(
-        self,
-        "inbox",
-        async () => [],
-        (set) => front().watchInbox((items) => set([...items])),
-      );
-      return {
-        variant: "owner",
-        notices,
-        inbox,
-        reply: ({ id, message, requestId, whenBusy, attachments }) =>
-          front().reply(id, message, requestId, whenBusy, attachments),
-        submit: ({ message, requestId, whenBusy, attachments }) =>
-          front().submit(message, requestId, whenBusy, attachments),
-        messageWorker: ({ worker, message, requestId, whenBusy, attachments }) =>
-          front().messageWorker(worker, message, requestId, whenBusy, attachments),
-        upload: (chunk) => front().upload(chunk),
-        editQueued: ({ worker, id, change }) => front().editQueued(worker, id, change),
-        abort: () => front().abort(),
-        stopWorker: ({ worker }) => front().stopWorker(worker),
-        closeWorker: ({ worker }) => front().closeWorker(worker),
-        reset: ({ handoff }) => front().reset(handoff),
-        compact: ({ instructions }) => front().compact(instructions),
-        changeDirectory: ({ path, worker }) => front().changeDirectory(path, worker),
-        workers: async () => [...(await front().workers())],
-        handOff: ({ worker, toRoot }) => front().handOff(worker, toRoot),
-        goals: async () => [...(await front().goals())],
-        seeGoal: ({ id, updatedAt }) => front().seeGoal(id, updatedAt),
-        statusLines: () => front().statusLines(),
-        history: ({ before, worker }) => front().history(before, worker),
-        pinMessage: ({ id, worker }) => front().pinMessage(id, worker),
-        command: ({ name, text, worker }) =>
-          front().command(
-            name,
-            text,
-            worker,
-            principal.kind === "client" && !principal.person ? "service" : "person",
-          ),
-        modelChoice: ({ worker }) => front().modelChoice(worker),
-        pickModel: ({ pick, saveDefault, worker }) => front().pickModel(pick, saveDefault, worker),
-      };
-    });
+  api.serve(Root, ({ root }, principal, self) => {
+    const core = self.registry(Core);
+    const front = () => frontOf(backendOf(core), root);
+    const notices = fed<ClientNotice[]>(
+      self,
+      async () => [],
+      (set) => front().watchNotices((items) => set([...items])),
+    );
+    const inbox = fed<InboxItem[]>(
+      self,
+      async () => [],
+      (set) => front().watchInbox((items) => set([...items])),
+    );
+    return {
+      notices,
+      inbox,
+      reply: ({ id, message, requestId, whenBusy, attachments }) =>
+        done(front().reply(id, message, requestId, whenBusy, attachments)),
+      submit: ({ message, requestId, whenBusy, attachments }) =>
+        done(front().submit(message, requestId, whenBusy, attachments)),
+      messageWorker: ({ worker, message, requestId, whenBusy, attachments }) =>
+        done(front().messageWorker(worker, message, requestId, whenBusy, attachments)),
+      upload: (chunk) => front().upload(chunk),
+      editQueued: ({ worker, id, change }) => front().editQueued(worker, id, change),
+      abort: async () => [...(await front().abort())],
+      stopWorker: ({ worker }) => done(front().stopWorker(worker)),
+      closeWorker: ({ worker }) => done(front().closeWorker(worker)),
+      reset: ({ handoff }) => done(front().reset(handoff)),
+      compact: ({ instructions }) => done(front().compact(instructions)),
+      changeDirectory: ({ path, worker }) => front().changeDirectory(path, worker),
+      workers: async () => [...(await front().workers())],
+      handOff: ({ worker, toRoot }) => done(front().handOff(worker, toRoot)),
+      goals: async () => [...(await front().goals())],
+      seeGoal: ({ id, updatedAt }) => done(front().seeGoal(id, updatedAt)),
+      statusLines: () => front().statusLines(),
+      history: ({ before, worker }) => front().history(before, worker),
+      pinMessage: ({ id, worker }) => front().pinMessage(id, worker),
+      command: ({ name, text, worker }) =>
+        front().command(name, text, worker, isPerson(principal) ? "person" : "service"),
+      modelChoice: ({ worker }) => front().modelChoice(worker),
+      pickModel: ({ pick, saveDefault, worker }) =>
+        done(front().pickModel(pick, saveDefault, worker)),
+    };
+  });
 
-    api.serve(Conversation, ({ root, worker }, _principal, self) => {
-      const core = self.get(Core, {});
-      const watch = self.resource("watch", {
-        version: 1,
-        open: () => frontOf(backendOf(core), root).viewWatch(worker),
-        close: async (handle) => {
-          await handle.stop();
-        },
-      });
-      const view = self.state("view", any<ConversationView>(), {
-        init: () => watch.value.value,
-      });
-      self.on(
-        "view",
-        watch,
-        (handle) => frames(handle),
-        (value, ctx) => view.replace(ctx, value),
-      );
-      return { variant: "owner", view };
-    });
-  },
-  { uses: [Core] },
-);
+  // The window of the conversation's active context, as Durable commits it; clients show it with `activeView`.
+  api.serve(Conversation, ({ root, worker }, _principal, self) => {
+    const core = self.registry(Core);
+    const view = self.follow<ConversationView>((observer, context: Context) =>
+      frontOf(backendOf(core), root).observeView(
+        worker === "" ? undefined : worker,
+        observer,
+        context,
+      ),
+    );
+    return { view };
+  });
+});
