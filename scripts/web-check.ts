@@ -3934,8 +3934,11 @@ async function journeys(
       }
       await page("window.away = false");
       await browser("wait", "--fn", live);
-      // More than a window holds, so the page reads the start of it from history, as it is near enough to the end.
+      // More than a window holds: the start of it is read from history once the reader is near, on a wide screen only
+      // after scrolling up.
       const rows = `[...document.querySelectorAll(".transcript .tool")].filter((item) => window.kept.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING).length`;
+      await browser("focus", ".transcript");
+      await browser("press", "PageUp");
       await browser("wait", "--fn", `${rows} >= 120`);
       check(Number(await page(rows)) === 120, "a tool call shows twice");
       check(
