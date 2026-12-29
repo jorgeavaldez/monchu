@@ -956,10 +956,14 @@ export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
       }
     }
   }
-  const toEnd = () => {
+  /** Scrolls for the page itself: noted at once, so its scroll event doesn't read as the reader coming down. */
+  const scrollTo = (top: number) => {
     const element = main.current;
-    if (element !== null) element.scrollTop = element.scrollHeight;
+    if (element === null) return;
+    element.scrollTop = top;
+    follow.current.top = element.scrollTop;
   };
+  const toEnd = () => scrollTo(main.current?.scrollHeight ?? 0);
   // The end moves when an item arrives or grows (a streamed reply, a card sizing on first paint) and when the editor
   // grows. Watched once, after layout, so neither a render nor a keystroke forces a layout of its own. Reading back,
   // the box getting shorter or taller (the editor growing, a keyboard opening) keeps what sits at its bottom in place.
@@ -972,7 +976,7 @@ export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
       const shrunk = follow.current.height - height;
       follow.current.height = height;
       if (left.peek() === undefined) toEnd();
-      else if (shrunk !== 0) element.scrollTop += shrunk;
+      else if (shrunk !== 0) scrollTo(element.scrollTop + shrunk);
     });
     sized.observe(element);
     for (const child of element.children) sized.observe(child);
@@ -1065,7 +1069,7 @@ export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
     const kept = held.current;
     held.current = undefined;
     if (main.current === null || !kept?.element.isConnected || left.peek() === undefined) return;
-    main.current.scrollTop += kept.element.getBoundingClientRect().top - kept.top;
+    scrollTo(main.current.scrollTop + kept.element.getBoundingClientRect().top - kept.top);
   }, [pages]);
   // The front's filter shows every message it counts: history is loaded back to the oldest of them, under the replies
   // lens to what the front said before it, as its question is after that; and again when a dropped link leaves a new gap.

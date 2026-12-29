@@ -1643,6 +1643,43 @@ async function journeys(
     },
   );
 
+  await journey(
+    "scroll: a key that scrolls back just as the page follows its end isn't undone",
+    async () => {
+      await menuSend("markdown");
+      // The transcript gets shorter, so the page scrolls to its end; the key comes before that scroll's own event.
+      const kept = await page(`new Promise((done) => {
+        const main = document.querySelector(".transcript");
+        // Short enough that any transcript scrolls.
+        main.style.maxHeight = "300px";
+        main.scrollTop = main.scrollHeight;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const height = main.clientHeight;
+          const sized = new ResizeObserver(() => {
+            if (main.clientHeight === height) return;
+            sized.disconnect();
+            main.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", bubbles: true }));
+            const end = main.scrollTop;
+            requestAnimationFrame(() => {
+              main.scrollTop = end - 200;
+              setTimeout(() => {
+                const moved = end - main.scrollTop;
+                main.style.maxHeight = "";
+                done(moved);
+              }, 300);
+            });
+          });
+          sized.observe(main);
+          main.style.maxHeight = "260px";
+        }));
+      })`);
+      check(Number(kept) >= 150, `the reader is ${text(String(kept))} px above the end, not 200`);
+      await browser("focus", ".transcript");
+      await browser("press", "End");
+      return "the view stayed where the key took it";
+    },
+  );
+
   await journey("skill: its instructions fold under its name, the typed text shows", async () => {
     const replies = `document.querySelectorAll(".assistant:not(.live)").length`;
     const before = Number(await page(replies));
