@@ -30,6 +30,7 @@ describe("Monchu models", () => {
     expect(models.getProviders().map((provider) => provider.id)).toEqual([
       "openai-codex",
       "cloudflare-workers-ai",
+      "cloudflare-ai-gateway",
       "claude-code",
       "opencode-go",
       "opencode",
@@ -61,7 +62,7 @@ describe("Monchu models", () => {
     expect(fixed.warnings).toHaveLength(2);
     expect(fixed.warnings[0]).toContain("no configured model faux/opus (front); faux has");
     expect(fixed.warnings[1]).toContain(
-      "providers: openai-codex, cloudflare-workers-ai, claude-code, opencode-go, opencode, openrouter, xai",
+      "providers: openai-codex, cloudflare-workers-ai, cloudflare-ai-gateway, claude-code, opencode-go, opencode, openrouter, xai",
     );
     expect(await configuredRoles(models, config)).toEqual({ config, warnings: [] });
     // On reload a bad role keeps the running one instead.
@@ -243,7 +244,11 @@ describe("Monchu models", () => {
   it("offers every model of the providers it adds from pi-ai, whatever its type", async () => {
     const value = await setup();
     const models = await openModels(value.directory);
-    const ids = (list: readonly AnyModel[]) => list.map((model) => `${model.type}:${model.id}`);
+    // A `:batch` model takes only batches, which no agent or `models` call sends.
+    const ids = (list: readonly AnyModel[]) =>
+      list
+        .filter((model) => !model.id.endsWith(":batch"))
+        .map((model) => `${model.type}:${model.id}`);
     for (const source of [
       cloudflareWorkersAIProvider(),
       opencodeGoProvider(),
@@ -252,7 +257,7 @@ describe("Monchu models", () => {
       xaiProvider(),
     ])
       expect(ids(models.getAllModels(source.id))).toEqual(
-        ids(source.getAllModels?.() ?? source.getModels()),
+        expect.arrayContaining(ids(source.getAllModels?.() ?? source.getModels())),
       );
     // OpenCode Go's plan covers its classifiers, so scripts may call them unless the user lists others.
     expect(models.getModelsOfType("classifier", "opencode-go").length).toBeGreaterThan(0);

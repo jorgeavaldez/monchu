@@ -1,5 +1,6 @@
 import type { AnyModel, Provider } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { withLiveCatalog } from "./live.ts";
 import { modelWindow, resolveSettings, type Settings, type WindowModel } from "../config.ts";
 
 /**
@@ -29,7 +30,7 @@ const retired = new Set(["gpt-5.6-sol", "gpt-5.6-terra"]);
 
 /** Monchu always uses device-code OAuth, including when tests supply a faux Codex provider. */
 export function createCodexProvider(
-  provider: Provider = openaiCodexProvider(),
+  provider: Provider = withLiveCatalog(openaiCodexProvider()),
   /** The run settings, read on each lookup: they can open a model's largest window. */
   settings: () => Settings = () => resolveSettings({}),
 ): Provider {

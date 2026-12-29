@@ -13,20 +13,21 @@ import {
   type MonchuConfig,
   type Settings,
 } from "../config.ts";
-import { OpenCodeGo, OpenCodeZen, OpenRouter, XAI } from "./api-key.ts";
+import { openCodeGo, openCodeZen, openRouter, xai } from "./api-key.ts";
 import { createClaudeCodeProvider } from "./claude-code.ts";
 import type { ClaudeTools } from "../tools/tool-search.ts";
-import { Cloudflare } from "./cloudflare.ts";
+import { cloudflare, cloudflareGateway } from "./cloudflare.ts";
 import { createCodexProvider } from "./codex.ts";
 import { FileCredentials } from "./credentials.ts";
+import { FileModelsStore } from "./live.ts";
 
 export { createDevProvider } from "./dev.ts";
 
 /**
  * Monchu's public models seam. Providers are code modules using pi-ai's native Provider contract.
  * Add a provider module and register it here; every role uses this same collection and credential store.
- * Only the explicit dev entry point and tests supply a faux provider. Catalogs are pi-ai's bundled ones: none are
- * fetched or persisted.
+ * Only the explicit dev entry point and tests supply a faux provider. Catalogs are pi-ai's bundled ones and what
+ * earlier refreshes stored in the home; opening fetches nothing.
  */
 export async function openModels(
   home: string,
@@ -48,18 +49,24 @@ export async function openModels(
         `${error instanceof Error ? error.message : String(error)} in ${home}: requests that need a login fail, and /login can't save one, until it is fixed or removed`,
       ),
     );
-  const models = createModels({ credentials });
+  const models = createModels({
+    credentials,
+    modelsStore: new FileModelsStore(join(home, "models-store.json")),
+  });
   models.setProvider(createCodexProvider(undefined, settings));
-  models.setProvider(Cloudflare);
+  models.setProvider(cloudflare());
+  models.setProvider(cloudflareGateway());
   models.setProvider(createClaudeCodeProvider(home, claude, undefined, claudeTools));
-  models.setProvider(OpenCodeGo);
-  models.setProvider(OpenCodeZen);
-  models.setProvider(OpenRouter);
-  models.setProvider(XAI);
+  models.setProvider(openCodeGo());
+  models.setProvider(openCodeZen());
+  models.setProvider(openRouter());
+  models.setProvider(xai());
   if (devProvider !== undefined)
     models.setProvider(
       devProvider.id === "openai-codex" ? createCodexProvider(devProvider, settings) : devProvider,
     );
+  // Before any role resolves: one can be on a model Pi added since this release.
+  await models.refresh({ allowNetwork: false });
   return models;
 }
 
@@ -134,7 +141,7 @@ export async function configuredRoles(
   const found = problems(models, next);
   const warnings: string[] = [...(config.warnings ?? [])];
   const using = (problem: string, role: { provider: string; modelId: string }) =>
-    `${problem}. Using ${role.provider}/${role.modelId} until config.json is fixed`;
+    `${problem}. Using ${role.provider}/${role.modelId} until config.json is fixed, or a newer model list has it`;
   for (const field of ["front", "worker"] as const) {
     const problem = found[field];
     const fallback = running?.[field] ?? roles?.[field];
@@ -146,7 +153,9 @@ export async function configuredRoles(
     next.profiles = { ...config.profiles };
     for (const { name, problem } of found.profiles) {
       delete next.profiles[name];
-      warnings.push(`${problem}. Profile ${name} is off until config.json is fixed`);
+      warnings.push(
+        `${problem}. Profile ${name} is off until config.json is fixed, or a newer model list has it`,
+      );
     }
   }
   return { config: next, warnings };

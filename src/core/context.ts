@@ -55,8 +55,6 @@ export function harnessSettings(
   },
   models: Pick<Models, "getModels">,
 ): HarnessSettings {
-  /** The caps of the settings last read: settings change only by a reload. */
-  let caps: { of: Settings; policies: ReturnType<typeof capPolicies> } | undefined;
   return {
     get extensions() {
       return current.defaults();
@@ -75,8 +73,7 @@ export function harnessSettings(
     },
     get compaction() {
       const { settings } = current;
-      if (caps?.of !== settings) caps = { of: settings, policies: capPolicies(settings, models) };
-      return { ...settings.compaction, modelOverrides: caps.policies };
+      return { ...settings.compaction, modelOverrides: capPolicies(settings, models) };
     },
     get retry() {
       return current.settings.retry;

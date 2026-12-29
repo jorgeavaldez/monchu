@@ -69,6 +69,7 @@ import { InboxItemsDoc, noteReplies, replyText, type InboxKind } from "./inbox.t
 import { Pusher, type PushSubscription } from "./push.ts";
 import { budgetNotice, HomeBudgetDoc, type BudgetLevel } from "./identity.ts";
 import { configuredRoles, defaultProviders, openModels } from "./models/index.ts";
+import { LIVE_MODELS_MS } from "./models/live.ts";
 import type { McpSignInPrompt } from "./mcp/auth.ts";
 import { steppedTimer } from "./timer.ts";
 import { createReloadControls, Extensions, RestartRequest } from "./reload.ts";
@@ -129,6 +130,10 @@ export class Monchu implements Client {
   };
   private planned: UpdatePlan | undefined;
   private edgeCheck: ReturnType<typeof setInterval> | undefined;
+  private modelsCheck: ReturnType<typeof setInterval> | undefined;
+  private readonly modelsRefresh = new AbortController();
+  /** Configured roles this device had no model for at open: a synced config.json can name one its lists don't have yet. */
+  private missingRoles = 0;
   private readonly startup: string[] = [];
   /** This process is the core: restarting re-executes it, so its own terminal must let go first. */
   readonly restartsProcess = true;
@@ -389,6 +394,8 @@ export class Monchu implements Client {
       void loaded.homeCheck.check();
       for (const [summary, text] of early) backend.tellFront(summary, text);
       backend.watchEdge();
+      backend.missingRoles = warnings.length - (written.warnings?.length ?? 0);
+      backend.watchModels();
       return backend;
     } catch (error) {
       try {
@@ -451,6 +458,7 @@ export class Monchu implements Client {
   async login(providerId: string, type: AuthType, interaction: AuthInteraction): Promise<void> {
     if (this.closing !== undefined) throw new Error("Monchu is closing");
     await this.models.login(providerId, type, interaction, { agentName: "Monchu" });
+    this.refreshModels({ providers: [providerId] });
     // Roles config.json leaves out follow the logged-in provider; a reload applies them from the next request.
     const { chosen } = this.extensions.config;
     if (chosen.front && chosen.worker) return;
@@ -1312,6 +1320,44 @@ export class Monchu implements Client {
     this.edgeCheck.unref();
   }
 
+  /** Models added since this release, at open and then as often as Pi checks; without them the known ones stay. */
+  private watchModels(): void {
+    this.refreshModels();
+    this.modelsCheck = setInterval(() => this.refreshModels({ force: true }), LIVE_MODELS_MS);
+    this.modelsCheck.unref();
+  }
+
+  /**
+   * Fetches the current model lists of the providers with a login, or of `providers` among them, in the background;
+   * unless `force`, only those not checked lately.
+   */
+  private refreshModels(options: { providers?: readonly string[]; force?: boolean } = {}): void {
+    const failed = (provider: string, error: unknown) =>
+      this.log.write("warn", "core.models", "model list not refreshed", {
+        provider,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    const { signal } = this.modelsRefresh;
+    void this.models
+      .refresh({ ...options, signal })
+      .then(({ errors }) => {
+        for (const [provider, error] of errors) failed(provider, error);
+        return this.findRoles();
+      })
+      .catch((error: unknown) => failed("all", error));
+  }
+
+  /** Applies configured roles whose model the lists now have. */
+  private async findRoles(): Promise<void> {
+    if (this.missingRoles === 0 || this.closing !== undefined) return;
+    const written = await loadStartupConfig(this.home);
+    const { warnings } = await configuredRoles(this.models, written);
+    const missing = warnings.length - (written.warnings?.length ?? 0);
+    if (missing >= this.missingRoles) return;
+    this.missingRoles = missing;
+    await this.reload();
+  }
+
   /**
    * A user approved an update: check it can run, then ask whoever restarts this process to close it; the entry point
    * installs `plannedUpdate` before re-executing. Never exposed as a model tool.
@@ -1347,6 +1393,8 @@ export class Monchu implements Client {
     const started = performance.now();
     this.stopTelemetry();
     clearInterval(this.edgeCheck);
+    clearInterval(this.modelsCheck);
+    this.modelsRefresh.abort();
     clearTimeout(this.rootsTimer);
     this.rootListeners.clear();
     try {
