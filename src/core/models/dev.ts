@@ -44,6 +44,10 @@ const MARKDOWN = [
   "[unsafe](javascript:alert(1)) <b>raw html</b> DONE",
 ].join("\n");
 
+/** An 8x8 PNG, what the faux painter paints. */
+const PICTURE =
+  "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mMwnnkGK2IYWhIAtNFmAS15QXgAAAAASUVORK5CYII=";
+
 function isObject(value: unknown): value is Record<string, JsonValue> {
   return isJsonValue(value) && typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -219,8 +223,33 @@ export function createDevProvider(): Provider {
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 65536,
       },
+      // For codemode scripts, once `settings.scriptModels` allows it: any prompt gives one small picture.
+      {
+        type: "image",
+        id: "painter",
+        name: "Faux painter",
+        api: "faux-images",
+        provider: faux.provider.id,
+        baseUrl: "http://localhost:0",
+        input: ["text"],
+        output: ["image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
     ],
     api: faux.provider,
+    images: {
+      "faux-images": {
+        generateImages: (model) =>
+          Promise.resolve({
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            output: [{ type: "image", data: PICTURE, mimeType: "image/png" }],
+            stopReason: "stop",
+            timestamp: Date.now(),
+          }),
+      },
+    },
     classifiers: {
       "faux-classifier": {
         classify: async (model, request) => {

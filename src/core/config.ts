@@ -64,6 +64,11 @@ export type RunSettings = {
    * starts its next message on a fresh context with a handoff instead of sending the expired one again. 0 turns it off.
    */
   cacheWindowMinutes?: Record<string, number>;
+  /**
+   * Classifier and image models codemode scripts may call, as `provider/modelId` or `provider/*`. None by default:
+   * such calls can charge the user.
+   */
+  scriptModels?: string[];
   httpIdleTimeoutMs?: number;
   shellPath?: string;
   shellCommandPrefix?: string;
@@ -177,6 +182,7 @@ export function resolveSettings(settings: RunSettings) {
       maxRetries: settings.retry?.provider?.maxRetries,
       maxRetryDelayMs: settings.retry?.provider?.maxRetryDelayMs ?? 60000,
     },
+    scriptModels: settings.scriptModels ?? [],
     httpIdleTimeoutMs: settings.httpIdleTimeoutMs ?? 300000,
     shellPath: settings.shellPath,
     shellCommandPrefix: settings.shellCommandPrefix,
@@ -491,6 +497,7 @@ function runSettings(value: unknown): RunSettings {
     "retry",
     "compaction",
     "cacheWindowMinutes",
+    "scriptModels",
     "httpIdleTimeoutMs",
     "shellPath",
     "shellCommandPrefix",
@@ -576,6 +583,16 @@ function runSettings(value: unknown): RunSettings {
         integer(minutes, `settings.cacheWindowMinutes.${key}`),
       ]),
     );
+  }
+  if (value.scriptModels !== undefined) {
+    if (
+      !Array.isArray(value.scriptModels) ||
+      !value.scriptModels.every(
+        (item): item is string => typeof item === "string" && /^[^/*\s]+\/(\*|[^*\s]+)$/.test(item),
+      )
+    )
+      throw new Error("settings.scriptModels must list models as provider/model or provider/*");
+    settings.scriptModels = value.scriptModels;
   }
   if (value.retry !== undefined) {
     object(value.retry, "settings.retry", [

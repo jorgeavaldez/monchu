@@ -314,6 +314,39 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
     ).toContain('echo:{"text":"over mcp"}');
   });
 
+  it("lets scripts paint and classify only with models config.json allows, from the next reload", async () => {
+    const paint = {
+      code: `
+        const [model] = await models.getAvailableOfType("image");
+        const { output } = await models.generateImages(model ?? { provider: "faux", id: "painter" }, {
+          input: [{ type: "text", text: "a square" }],
+        });
+        output.forEach((block) => image(block));`,
+    };
+    const refused = await call("codemode", paint);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("hasn't allowed scripts to use faux/painter");
+
+    const path = join(monchu.home, "config.json");
+    const before = await readFile(path, "utf8");
+    const config: unknown = JSON.parse(before);
+    await writeFile(
+      path,
+      JSON.stringify({ ...Object(config), settings: { scriptModels: ["faux/painter"] } }),
+    );
+    await ok("reload_extensions", {});
+    expect(await ok("codemode", paint)).toMatch(/Image saved to .+\.png \(image\/png/);
+    expect(
+      results("codemode")
+        .at(-1)
+        ?.content.some((part) => part.type === "image"),
+    ).toBe(true);
+
+    await writeFile(path, before);
+    await ok("reload_extensions", {});
+    expect((await call("codemode", paint)).isError).toBe(true);
+  });
+
   it("runs the bundled jj plugin's tools", async () => {
     const status = await call("jj", { cwd: monchu.home, request: { operation: "status" } });
     const write = await call("jj_write", {

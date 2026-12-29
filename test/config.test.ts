@@ -381,6 +381,8 @@ describe("config", () => {
     ],
     [{ settings: { cacheWindowMinutes: 60 } }, "settings.cacheWindowMinutes must be an object"],
     [{ settings: { httpIdleTimeoutMs: 0.5 } }, "settings.httpIdleTimeoutMs"],
+    [{ settings: { scriptModels: ["*"] } }, "settings.scriptModels"],
+    [{ settings: { scriptModels: "openrouter/*" } }, "settings.scriptModels"],
     [{ settings: { shellTimeout: -1 } }, "settings.shellTimeout"],
     [{ settings: { defaultTools: ["bash", "-edit"] } }, "must not mix"],
     [{ settings: { defaultTools: ["bad"] } }, "unknown built-in"],

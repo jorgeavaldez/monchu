@@ -15,7 +15,7 @@ import { Inbox } from "./inbox.ts";
 import { createJobs } from "./jobs.ts";
 import { loadMcpConfig } from "./mcp/config.ts";
 import { createMcpTools } from "./mcp/tools.ts";
-import { Codemode } from "./tools/codemode.ts";
+import { createCodemode } from "./tools/codemode.ts";
 import { createPiTools } from "./tools/pi-tools.ts";
 import { createRedaction, createSecrets } from "./secrets/tool.ts";
 import { createPluginSections, reservedTasks } from "./plugins.ts";
@@ -27,6 +27,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
   const loaded = await inputs.plugins.load(config);
   const context = createContext(inputs.home, config.settings, loaded.skills);
   const tools = createPiTools(context.settings, inputs.finders, inputs.vault);
+  const codemode = createCodemode(context.settings.scriptModels);
   const memory = createMemory(inputs.home);
   const identity = createIdentity(inputs.home, inputs.reportSkipped, inputs.observeBudget);
   // An mcp.json or mcp.local.json that isn't JSON must not keep the device from opening: no server loads.
@@ -58,7 +59,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
     workers([]),
     jobs([]).extension,
     Roots,
-    Codemode,
+    codemode,
     Goals,
     Inbox,
   ];
@@ -80,7 +81,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
     workers(search.preload),
     jobsNow.extension,
     Roots,
-    Codemode,
+    codemode,
     Goals,
     memory,
     identity,

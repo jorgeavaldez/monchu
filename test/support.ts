@@ -64,7 +64,7 @@ import { fileURLToPath } from "node:url";
 import { parseSync, Visitor, type Node } from "oxc-parser";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { Codemode } from "../src/core/tools/codemode.ts";
+import { createCodemode } from "../src/core/tools/codemode.ts";
 import type { ClaudeTools } from "../src/core/tools/tool-search.ts";
 import {
   type ClaudeConfig,
@@ -287,7 +287,7 @@ export async function setup(
   models.setProvider(faux.provider);
   const registry = createRegistry();
   registry.install(createWorkerTools(() => fauxRole, profiles));
-  registry.install(Codemode);
+  registry.install(createCodemode([]));
   const directory = await mkdtemp(join(tmpdir(), "monchu-test-"));
   directories.add(directory);
   await writeFile(
