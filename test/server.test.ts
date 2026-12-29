@@ -21,6 +21,7 @@ import {
   memoryCore,
   memoryDial,
   prepareHome,
+  reachedAgain,
   route,
   setup,
   smokeHome,
@@ -127,6 +128,7 @@ describe("server", () => {
       ).toEqual([]);
       expect(closed).toEqual([false]);
       expect(said("before")).toBe(true);
+      await reachedAgain(client, root);
       await root.submit("after", "server:2", "followUp");
       await waitFor(() => said("after"));
       view.dispose();
@@ -171,6 +173,7 @@ describe("server", () => {
       // A new core starts behind the server, on the code it was started with.
       await client.restart();
       await waitFor(() => core.starts === 2 && core.status.state === "running");
+      await reachedAgain(client, root);
       await root.submit("restarted", "server:3", "followUp");
       await waitFor(() => said("restarted"));
       view.dispose();

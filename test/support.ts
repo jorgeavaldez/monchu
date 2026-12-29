@@ -1014,6 +1014,22 @@ export async function waitFor(
 }
 
 /**
+ * Resolves once `client` reaches the new core after a restart. It gets its session and `root` back one after the other,
+ * and calls fail once the session counts as lost, so a root that answers does not yet say the next call will: wait for
+ * both.
+ */
+export async function reachedAgain(client: Client, root: RootClient): Promise<void> {
+  await waitFor(
+    () =>
+      Promise.all([root.workers(), client.currentRoot()]).then(
+        () => true,
+        () => false,
+      ),
+    30_000,
+  );
+}
+
+/**
  * What a home's structured log says, one record body per line, for checks on what was logged. Decoded, not raw: JSON
  * escapes the backslashes of Windows paths.
  */

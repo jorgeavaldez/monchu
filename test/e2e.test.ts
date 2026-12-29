@@ -29,6 +29,7 @@ import {
   entryProcess,
   fixtureServer,
   front,
+  reachedAgain,
   runEntry,
   smokeHome,
   textOf,
@@ -175,8 +176,8 @@ async function ok(tool: string, args: object): Promise<string> {
 }
 
 /**
- * A person's /restart, back once the client reaches the new core: calls fail until it holds its root there again
- * (`src/api/lasting.ts`), as the wire contract says. A quick one is no lost connection, so only the server says it ran.
+ * A person's /restart, back once the client reaches the new core: calls fail until it holds its session and root there
+ * again (`src/api/lasting.ts`). A quick one is no lost connection, so only the server says it ran.
  */
 async function restart(): Promise<void> {
   const server = await monchu.client.host.get(Server, {}, BACKGROUND_CONTEXT);
@@ -190,14 +191,7 @@ async function restart(): Promise<void> {
   } finally {
     server.release();
   }
-  await waitFor(
-    () =>
-      monchu.root.workers().then(
-        () => true,
-        () => false,
-      ),
-    30_000,
-  );
+  await reachedAgain(monchu.client, monchu.root);
 }
 
 /** What the front's model was given: its tools and prompt section names. */
