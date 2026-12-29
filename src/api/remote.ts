@@ -16,7 +16,6 @@ import {
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Api, AuthInteraction, AuthType, Model } from "@earendil-works/pi-ai";
 import type { ConversationView, ModelRef } from "@earendil-works/pi-durable";
-import { activeView } from "./active-view.ts";
 import {
   ATTACHMENT_MAX_BYTES,
   formatBytes,
@@ -26,7 +25,15 @@ import {
   type ImagePlace,
 } from "./attachments.ts";
 import { randomId } from "./ids.ts";
-import type { Client, JobControl, LoginEntry, RootClient, RootSummary, Watched } from "./client.ts";
+import type {
+  Client,
+  HistoryQuery,
+  JobControl,
+  LoginEntry,
+  RootClient,
+  RootSummary,
+  Watched,
+} from "./client.ts";
 import {
   Conversation,
   Root,
@@ -46,17 +53,6 @@ const context = BACKGROUND_CONTEXT;
 function plain(error: unknown): Error {
   if (error instanceof PluginError) return new Error(error.message, { cause: error });
   return error instanceof Error ? error : new Error(String(error));
-}
-
-/** `watched` with each value as `map` makes it. */
-function mapped<T, U>(watched: Watched<T>, map: (value: T) => U): Watched<U> {
-  return {
-    get value() {
-      return map(watched.value);
-    },
-    subscribe: (listener) => watched.subscribe((value) => listener(map(value))),
-    dispose: () => watched.dispose(),
-  };
 }
 
 /** Attachments as a call carries them: left out when there are none. */
@@ -87,11 +83,7 @@ class RemoteRoot implements RootClient {
       worker: workerName ?? "",
       placedImages: this.client.placedImages,
     });
-    // The core sends the window that holds the active context; clients show the active context.
-    return mapped(
-      lasting.state((ref) => ref.view, true),
-      activeView,
-    );
+    return lasting.state((ref) => ref.view, true);
   }
   /**
    * Sends the file in chunks under the socket's message limit. A chunk waits through a dropped connection, such as a
@@ -233,11 +225,11 @@ class RemoteRoot implements RootClient {
     );
   }
   /** A read, so it waits through a drop instead of failing at once. */
-  async history(before: number, workerName?: string) {
+  async history(query: HistoryQuery, workerName?: string) {
     return this.client.outlast(async () =>
       (await this.client.rootRef(this.id)).history(
         {
-          before,
+          query,
           placedImages: this.client.placedImages,
           ...(workerName === undefined ? {} : { worker: workerName }),
         },

@@ -35,6 +35,7 @@ import type { AgentRow, AgentStatus } from "./components/agents-panel.ts";
 import type { Meter } from "./components/footer.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
 import { contextUsage, lastActive, presentation } from "../ui/state.ts";
+import { Transcript } from "../ui/transcript.ts";
 import { browserHere, pastedImagePaths, readClipboard } from "./system.ts";
 import { MonchuTui, type LocalFile } from "./view.ts";
 
@@ -82,6 +83,8 @@ export async function runTerminal(
   let restarting = false;
   let selected: string | undefined;
   let root: Watched<ConversationView> | undefined;
+  /** What is loaded of the conversation shown; another one starts from its newest entries. */
+  let transcript: { of: Watched<ConversationView>; held: Transcript } | undefined;
   let stopRoot: (() => void) | undefined;
   let stopReports: (() => void) | undefined;
   let stopRoots: (() => void) | undefined;
@@ -146,7 +149,16 @@ export async function runTerminal(
   function show(force = false): void {
     if (closing) return;
     const state = selected === undefined ? root : workers.get(selected)?.state;
-    if (state) view.apply(state.value, selected, force);
+    if (state) {
+      if (transcript?.of !== state) {
+        transcript?.held.close();
+        transcript = {
+          of: state,
+          held: new Transcript(front, selected, state.value, () => show()),
+        };
+      }
+      view.apply(transcript.held.merge(state.value), selected, force);
+    }
     const rows = agentRows();
     view.setWorkers(rows.filter((row) => row.value !== ""));
     view.updateAgents(rows);
@@ -259,6 +271,16 @@ export async function runTerminal(
       if (root !== undefined && presentation(root.value).status) interrupt();
     },
     exit,
+    loadMore: async (row) => {
+      try {
+        await transcript?.held.load(row);
+        return true;
+      } catch (error) {
+        fail(error);
+        return false;
+      }
+    },
+    loadContext: () => void transcript?.held.loadContext().catch(fail),
   });
 
   // Coalesce discovery, and never query the worker registry on every streaming revision.
@@ -818,7 +840,7 @@ export async function runTerminal(
         break;
       case "/reply":
         await front.reply(
-          input.id,
+          selected === undefined ? (transcript?.held.codeOf(input.id) ?? input.id) : input.id,
           input.text,
           randomUUID(),
           whenBusy,
@@ -827,7 +849,10 @@ export async function runTerminal(
         view.notice(`replied · ${input.id}`);
         break;
       case "/pin": {
-        const { pin, existed } = await front.pinMessage(input.id, selected);
+        const { pin, existed } = await front.pinMessage(
+          transcript?.held.codeOf(input.id) ?? input.id,
+          selected,
+        );
         view.notice(`${existed ? "already pinned" : "pinned"} · ${pin.code} · ${pin.headline}`);
         break;
       }
@@ -950,6 +975,7 @@ export async function runTerminal(
       worker.state.dispose();
     }
     root?.dispose();
+    transcript?.held.close();
     view.stop();
     await herdr?.release();
   }

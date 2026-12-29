@@ -8,14 +8,19 @@ import { openDevMonchu } from "../src/core/dev-faux.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { monchuHome } from "../src/core/home.ts";
 import { runTerminal } from "../src/tui/app.ts";
+import { initTheme } from "../src/tui/theme/theme.ts";
+import { MonchuTui } from "../src/tui/view.ts";
 import {
   cleanup,
+  context,
   fauxRole,
   lastMessage,
+  open,
   prepareHome,
   route,
   setup,
   textOf,
+  viewState,
   waitFor,
   front,
 } from "./support.ts";
@@ -402,14 +407,14 @@ it("keeps notices beside their entries through compaction and says the context w
     send(screen, "/compact");
     const lines = await visible(screen, "system · context compacted · manual");
     const chat = lines.map((line) => line.trim()).filter(Boolean);
-    // Only the kept reply remains; the notices about summarized entries are not replayed beneath it.
-    expect(chat[0]).toBe("[Earlier context summarized]");
-    expect(chat[1]).toBe("noted");
-    expect(chat.slice(3, 5)).toEqual([
+    // What the model no longer sees stays above the mark, each notice beside its entry.
+    const mark = chat.indexOf("[Earlier context summarized]");
+    expect(chat.slice(0, mark).join("\n")).toMatch(/noted[\s\S]*second[\s\S]*received · root/);
+    expect(chat[mark + 1]).toBe("noted");
+    expect(chat.slice(mark + 3, mark + 5)).toEqual([
       "system · compaction started",
       "system · context compacted · manual",
     ]);
-    expect(chat.join("\n")).not.toMatch(/Monchu · \/help|received · root/);
   } finally {
     send(screen, "/quit");
     await running;
@@ -417,6 +422,197 @@ it("keeps notices beside their entries through compaction and says the context w
     await cleanup();
   }
 });
+
+it("opens a long conversation at its end, loads what is above as the reader scrolls back, and keeps their line", async () => {
+  const value = await setup();
+  await writeFile(
+    join(value.directory, "config.json"),
+    JSON.stringify({ front: fauxRole, worker: fauxRole, plugins: { classifier: null } }),
+  );
+  prepareHome(value.directory);
+  route(value.faux, () => fauxAssistantMessage("a new reply"));
+  const backend = await Monchu.open(value.directory, value.faux.provider);
+  const root = await front(backend);
+  const conversation = await root.conversation();
+  const call = fauxAssistantMessage(
+    [fauxToolCall("bash", { command: "split.txt" }, { id: "split" })],
+    {
+      stopReason: "toolUse",
+    },
+  );
+  await conversation.commit(async (tx) => {
+    const say = (content: string) =>
+      tx.appendEntry(conversation.id, {
+        kind: "pi.user",
+        model: [{ role: "user", content, timestamp: 1700000000000 }],
+      });
+    for (let index = 0; index < 250; index++) await say(`note ${index}.`);
+    // The newest 50 entries start with this call's result, so its call comes with the page before.
+    await tx.appendEntry(conversation.id, { kind: "pi.assistant", model: [call] });
+    await tx.appendEntry(conversation.id, {
+      kind: "pi.tool-result",
+      model: [
+        {
+          role: "toolResult",
+          toolCallId: "split",
+          toolName: "bash",
+          content: [{ type: "text", text: "split output" }],
+          isError: false,
+          timestamp: 1700000000000,
+        },
+      ],
+    });
+    for (let index = 250; index < 299; index++) await say(`note ${index}.`);
+  }, context);
+  const screen = new VirtualTerminal(60, 30);
+  const running = runTerminal(backend, await backend.currentRoot(), screen);
+  const shown = async () =>
+    (await screen.flushAndGetViewport()).flatMap((line) => /note (\d+)\./.exec(line)?.[1] ?? []);
+  try {
+    await visible(screen, "note 298.");
+    // A page at a time up to the start: nothing is skipped or shown twice, whatever loads above meanwhile.
+    const seen: number[] = [];
+    let calls = 0;
+    for (let page = 0; page < 200 && !seen.includes(0); page++) {
+      const before = (await shown()).map(Number);
+      expect(before).toEqual(before.toSorted((x, y) => x - y));
+      for (const each of before) if (!seen.includes(each)) seen.push(each);
+      const view = (await screen.flushAndGetViewport()).join("\n");
+      if (view.includes("split output")) {
+        expect(view.match(/split output/g)).toHaveLength(1);
+        if (view.includes("split.txt")) calls++;
+      }
+      screen.sendInput("\x1b[5~");
+      // Half the page moved at least, and what was at the top is still in sight.
+      await waitFor(async () => {
+        const now = (await shown()).map(Number);
+        return now[0] !== before[0] || before[0] === 0;
+      });
+    }
+    expect(seen.toSorted((x, y) => x - y)).toEqual(Array.from({ length: 299 }, (_, i) => i));
+    expect(calls).toBeGreaterThan(0);
+    expect((await screen.flushAndGetViewport()).join("\n")).not.toContain("earlier messages");
+    // A reply arriving meanwhile leaves the reader where they are.
+    const place = await shown();
+    await root.submit("hello", "hello", "followUp");
+    const view = await root.viewState();
+    await waitFor(() =>
+      view.value.entries.some((entry) => textOf(entry.model?.[0]) === "a new reply"),
+    );
+    view.dispose();
+    expect(await shown()).toEqual(place);
+  } finally {
+    send(screen, "/quit");
+    await running;
+    await backend.close();
+    await cleanup();
+  }
+}, 60_000);
+
+it("keeps the reader's line when the call of the result at its top loads", async () => {
+  const value = await setup();
+  const { harness, root } = await open(value);
+  const call = fauxAssistantMessage(
+    [fauxToolCall("bash", { command: "split.txt" }, { id: "split" })],
+    {
+      stopReason: "toolUse",
+    },
+  );
+  await root.commit(async (tx) => {
+    const say = (content: string) =>
+      tx.appendEntry(root.id, {
+        kind: "pi.user",
+        model: [{ role: "user", content, timestamp: 1700000000000 }],
+      });
+    for (let index = 0; index < 100; index++) await say(`note ${index}.`);
+    await tx.appendEntry(root.id, { kind: "pi.assistant", model: [call] });
+    await tx.appendEntry(root.id, {
+      kind: "pi.tool-result",
+      model: [
+        {
+          role: "toolResult",
+          toolCallId: "split",
+          toolName: "bash",
+          content: [{ type: "text", text: "split output" }],
+          isError: false,
+          timestamp: 1700000000000,
+        },
+      ],
+    });
+    for (let index = 100; index < 149; index++) await say(`note ${index}.`);
+  }, context);
+  initTheme("dark");
+  const screen = new VirtualTerminal(60, 20);
+  // The page loads only when the test says so, after the reader reached the top.
+  const ui = new MonchuTui(screen, value.directory, {
+    submit: () => {},
+    editQueued: () => {},
+    abort: () => {},
+    exit: () => {},
+  });
+  const state = await viewState(root, context);
+  const stop = state.subscribe((view) => ui.apply(view));
+  const top = async () =>
+    (await screen.flushAndGetViewport())
+      .map((line) => line.trim())
+      .find((line) => /^note \d+\.$/.test(line));
+  try {
+    ui.start();
+    ui.apply(state.value);
+    ui.ui.renderNow(true);
+    ui.ui.scrollToTop();
+    ui.ui.renderNow(true);
+    expect((await screen.flushAndGetViewport()).join("\n")).toContain("split output");
+    expect(await top()).toBe("note 100.");
+    const [earlier] = state.value.rows;
+    if (earlier === undefined || earlier.kind === "entry") throw new Error("No earlier row");
+    await state.transcript.load(earlier);
+    ui.ui.renderNow(true);
+    const view = (await screen.flushAndGetViewport()).join("\n");
+    expect(view).toContain("note 100.");
+    expect(view.match(/split output/g)).toHaveLength(1);
+  } finally {
+    stop();
+    state.dispose();
+    ui.stop();
+    await harness.close(context);
+    await cleanup();
+  }
+});
+
+it("searches the whole context, though only its newest entries were loaded", async () => {
+  const value = await setup();
+  await writeFile(
+    join(value.directory, "config.json"),
+    JSON.stringify({ front: fauxRole, worker: fauxRole, plugins: { classifier: null } }),
+  );
+  prepareHome(value.directory);
+  const backend = await Monchu.open(value.directory, value.faux.provider);
+  const conversation = await (await front(backend)).conversation();
+  await conversation.commit(async (tx) => {
+    for (let index = 0; index < 300; index++)
+      await tx.appendEntry(conversation.id, {
+        kind: "pi.user",
+        model: [{ role: "user", content: `note ${index}.`, timestamp: 1700000000000 }],
+      });
+  }, context);
+  const screen = new VirtualTerminal(60, 30);
+  const running = runTerminal(backend, await backend.currentRoot(), screen);
+  try {
+    await visible(screen, "note 299.");
+    screen.sendInput("\x1b[102;6u");
+    screen.sendInput("note 7.");
+    await visible(screen, "1/1");
+    screen.sendInput("\r");
+    await waitFor(async () => (await screen.flushAndGetViewport()).join("\n").includes("note 8."));
+    screen.sendInput("\x1b");
+  } finally {
+    send(screen, "/quit");
+    await running;
+    await backend.close();
+    await cleanup();
+  }
+}, 30_000);
 
 it("keeps API-key login prompts out of chat, editor history and raw terminal output", async () => {
   const value = await setup({ provider: "opencode" });

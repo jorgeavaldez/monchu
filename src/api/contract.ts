@@ -280,7 +280,7 @@ export const Session = remote("monchu.session", {
 
 /** One root's front and crew; methods with a `worker` act on that worker of the root. */
 export const Root = remote("monchu.root", {
-  version: 5,
+  version: 6,
   params: { root: id },
   hostAddress: () => CoreHost(),
   state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
@@ -313,7 +313,18 @@ export const Root = remote("monchu.root", {
     goals: method(undefined, trusted<(Goal & { changed: boolean })[]>()),
     seeGoal: method(obj({ id: text, updatedAt: num() })),
     statusLines: method(undefined, trusted<string[]>()),
-    history: method(obj({ before: count, worker, placedImages }), trusted<HistoryPage>()),
+    history: method(
+      obj({
+        query: obj({
+          minEntryId: opt(count),
+          maxEntryId: opt(count),
+          order: opt(oneOf("ascending", "descending")),
+        }),
+        worker,
+        placedImages,
+      }),
+      trusted<HistoryPage>(),
+    ),
     image: method(
       obj({ place: obj({ entry: count, index: count }), thumbnail: bool(), worker }),
       trusted<ImageContent>(),
@@ -353,11 +364,12 @@ export const Server = remote("monchu.server", {
 });
 
 /**
- * The committed view of a root's front, or of one of its workers: `worker` names it, empty for the front. With
- * `placedImages`, its entries' images come without their bytes.
+ * The committed view of a root's front, or of one of its workers: `worker` names it, empty for the front. Its entries
+ * are a window, the newest ones; `Root.history` pages the rest. With `placedImages`, its entries' images come without
+ * their bytes.
  */
 export const Conversation = remote("monchu.conversation", {
-  version: 3,
+  version: 4,
   params: { root: id, worker: str(), placedImages },
   hostAddress: () => CoreHost(),
   state: { view: trusted<ConversationView>() },

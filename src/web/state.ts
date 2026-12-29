@@ -22,7 +22,8 @@ import type { Connection } from "../api/remote.ts";
 import { formatJobEvent } from "../ui/jobs.ts";
 import { loginHints } from "../ui/login.ts";
 import type { Marks, MenuItem } from "./menu.tsx";
-import { Showing, type Earlier, type Filter, type NoticeKind } from "./showing.ts";
+import { contextMarker, type Loaded, type Missing } from "../ui/transcript.ts";
+import { Showing, type Filter, type NoticeKind } from "./showing.ts";
 
 export type { Filter } from "./showing.ts";
 
@@ -394,28 +395,34 @@ function rootNotice(
 }
 
 /** The shown root's view of a conversation, once attached. */
-export function view(name: string | undefined): Signal<ConversationView> | undefined {
+export function view(name: string | undefined): ReadonlySignal<ConversationView> | undefined {
   return here.value?.views.value.get(name ?? "")?.state;
 }
 
-/** The shown root's transcript of a conversation: its view, with what was said before it as far as the page loaded. */
-export function whole(name: string | undefined): ReadonlySignal<ConversationView> | undefined {
+/** The shown root's transcript of a conversation: everything the page loaded of it. */
+export function whole(name: string | undefined): ReadonlySignal<Loaded> | undefined {
   return here.value?.views.value.get(name ?? "")?.whole;
 }
 
-/** How far back the shown root's conversation is loaded before its view. */
-export function earlier(name: string | undefined): ReadonlySignal<Earlier> | undefined {
-  return here.value?.views.value.get(name ?? "")?.earlier;
+/** How many pages of the shown root's conversation came in: it changes only when what is loaded grew by one. */
+export function pages(name: string | undefined): ReadonlySignal<number> | undefined {
+  return here.value?.views.value.get(name ?? "")?.pages;
 }
 
 /**
- * Load what the shown root's conversation said before its view: a page, or back to entry `until`; false when it failed,
- * which shows as a notice. A dropped link only delays it.
+ * Load more of what the shown root's conversation said: a page of what a row stands for, everything back to an entry's
+ * id, or the context the model sees. False when it failed, which shows as a notice; a dropped link only delays it.
  */
-export async function loadEarlier(name: string | undefined, until?: number): Promise<boolean> {
+export async function loadMore(
+  name: string | undefined,
+  what: Missing | number | "context",
+): Promise<boolean> {
   const at = here.value;
+  const transcript = at?.views.value.get(name ?? "")?.transcript;
   try {
-    await at?.loadEarlier(name, until);
+    if (what === "context") await transcript?.loadContext();
+    else if (typeof what === "number") await transcript?.loadBackTo(what);
+    else await transcript?.load(what);
     return true;
   } catch (error) {
     at?.notice(`history: ${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -469,13 +476,13 @@ export async function openRoot(id: string, push = false): Promise<void> {
   await at.refreshWorkers();
   const front = at.views.value.get("");
   let lastEntry = front?.state.value.entries.at(-1)?.id;
-  let lastHead = front?.state.value.entries[0]?.id;
+  let lastHead = contextMarker(front?.state.value.entries ?? [])?.id ?? 0;
   if (front !== undefined)
     at.own(
       front.state.subscribe((value) => {
-        // A compaction commits a new head marker, far above the reader; one shown on opening is not news.
-        const head = value.entries[0];
-        if (head !== undefined && head.id !== lastHead) {
+        // A compaction marks where its context starts, far above the reader; one shown on opening is not news.
+        const head = contextMarker(value.entries);
+        if (head !== undefined && head.id > lastHead) {
           lastHead = head.id;
           if (head.kind === "pi.compaction") {
             const reason =

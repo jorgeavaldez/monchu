@@ -360,7 +360,7 @@ describe("committed Durable presentation", () => {
   });
 
   it.each(["dark", "light"])(
-    "renders real tool calls/results on a narrow %s viewport and rebuilds after reset",
+    "renders real tool calls/results on a narrow %s viewport and keeps them above a reset's mark",
     async (theme) => {
       const value = await setup();
       value.faux.setResponses([
@@ -392,7 +392,8 @@ describe("committed Durable presentation", () => {
         expect(lines.every((line) => visibleWidth(line) <= screen.columns)).toBe(true);
         await root.reset(undefined, context);
         ui.ui.renderNow(true);
-        expect((await screen.flushAndGetViewport()).join("\n")).not.toContain("missing-file.txt");
+        const after = (await screen.flushAndGetViewport()).join("\n");
+        expect(after).toMatch(/missing-file\.txt[\s\S]*finished[\s\S]*\[New context\]/);
         expect(value.reports).toEqual([]);
       } finally {
         stop();

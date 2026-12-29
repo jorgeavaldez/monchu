@@ -576,8 +576,7 @@ export const sessionFacet = (monchu: Monchu): Facet<Principal> =>
         goals: async () => [...(await front().goals())],
         seeGoal: ({ id, updatedAt }) => done(front().seeGoal(id, updatedAt)),
         statusLines: () => front().statusLines(),
-        history: ({ before, worker, placedImages }) =>
-          front().history(before, worker, placedImages),
+        history: ({ query, worker, placedImages }) => front().history(query, worker, placedImages),
         image: ({ place, thumbnail, worker }) => front().image(place, thumbnail, worker),
         pinMessage: ({ id, worker }) => front().pinMessage(id, worker),
         command: ({ name, text, worker }) =>
@@ -588,7 +587,7 @@ export const sessionFacet = (monchu: Monchu): Facet<Principal> =>
       };
     });
 
-    // The window of the conversation's active context, as Durable commits it; clients show it with `activeView`.
+    // Durable's own window over the conversation, with the operations of each commit.
     api.serve(Conversation, ({ root, worker, placedImages }, _principal, self) => {
       const observe = (observer: Observer<ConversationView>, context: Context) =>
         monchu.root(root).observeView(worker === "" ? undefined : worker, observer, context);

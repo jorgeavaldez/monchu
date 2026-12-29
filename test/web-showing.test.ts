@@ -5,6 +5,7 @@ import type { ConversationView, EntryDraft, EntryRecord } from "@earendil-works/
 import { afterEach, describe, expect, it } from "vitest";
 import type { InboxItem } from "../src/api/client.ts";
 import { Monchu } from "../src/core/backend.ts";
+import type { Loaded } from "../src/ui/transcript.ts";
 import { Showing } from "../src/web/showing.ts";
 import {
   cleanup,
@@ -117,6 +118,7 @@ describe("a root's showing in the web page", () => {
             ? [`${message.role}: ${textOf(message)}`]
             : [];
         });
+      const older = (view: Loaded) => view.rows.some((row) => row.kind !== "entry");
       const say = async (text: string) => {
         await root.submit(text, text, "followUp");
         const reply = await root.viewState();
@@ -128,34 +130,27 @@ describe("a root's showing in the web page", () => {
       const watching = await attached();
       await say("first");
       await say("second");
-      expect(watching.earlier.value.more).toBe(false);
+      expect(older(watching.whole.value)).toBe(false);
       await root.compact(undefined);
-      await waitFor(() => watching.state.value.entries[0]?.kind === "pi.compaction");
-      const kept = lines(watching.state.value);
-      expect(kept).not.toContain("user: first");
+      await waitFor(() => lines(watching.whole.value).includes("⟲ compacted"));
       const watched = lines(watching.whole.value);
       expect(watched.slice(0, 2)).toEqual(["user: first", "assistant: re first"]);
-      expect(watched.indexOf("⟲ compacted")).toBe(watched.length - kept.length);
+      // The mark sits where its context starts: above the newest reply, all the compaction kept.
+      expect(watched.slice(-2)).toEqual(["⟲ compacted", "assistant: re second"]);
 
-      // A page opened after it loads the same history back, and the start of the conversation ends it.
+      // A page opened after it shows the same.
       const opened = await attached();
-      expect(lines(opened.whole.value)).toEqual(kept);
-      expect(opened.earlier.value.more).toBe(true);
-      await opened.showing.loadEarlier(undefined);
       expect(lines(opened.whole.value)).toEqual(watched);
-      expect(opened.earlier.value).toMatchObject({ more: false, loading: false });
-      expect(opened.earlier.value.entries.some((entry) => entry.kind === "pi.system")).toBe(false);
 
       // After /new too, a link to the first message loads back to it across both marks.
       await root.reset(undefined);
       await say("third");
       const later = await attached();
-      expect(lines(later.whole.value)).toEqual(["⟲ new", "user: third", "assistant: re third"]);
       const first = watching.whole.value.entries.find(
         (entry) => entry.model?.[0]?.role === "user" && textOf(entry.model[0]) === "first",
       );
       if (first === undefined) throw new Error("No first message");
-      await later.showing.loadEarlier(undefined, first.id);
+      await later.transcript.loadBackTo(first.id);
       expect(lines(later.whole.value)).toEqual([
         ...watched,
         "⟲ new",
@@ -212,14 +207,16 @@ describe("a root's showing in the web page", () => {
       await append(said("u7"));
       // The newer context starts before the older mark, at u5.
       await append(mark(first[4]));
-      await waitFor(() => watching.state.value.entries.length === 4);
-      // A page opened now gets the older mark from history too, though the view's context starts before it.
+      await waitFor(
+        () => lines(watching.whole.value).filter((line) => line.startsWith("⟲")).length === 2,
+      );
+      // A page opened now shows the older mark too, though the newer context starts before it.
       const between = await attached();
-      await between.showing.loadEarlier(undefined, 0);
+      await between.transcript.loadBackTo(0);
       expect(lines(between.whole.value).filter((line) => line.startsWith("⟲")).length).toBe(2);
       between.showing.close();
       await append(said("u8"));
-      // One commit says u9 and u10 and marks a context from u10: the page hears only where it ended, as after a drop.
+      // One commit says u9 and u10 and marks a context from u10.
       await conversation.commit(async (tx) => {
         await tx.appendEntry(conversation.id, said("u9"));
         await tx.appendEntry(
@@ -227,10 +224,10 @@ describe("a root's showing in the web page", () => {
           mark(await tx.appendEntry(conversation.id, said("u10"))),
         );
       }, context);
-      await waitFor(() => lines(watching.state.value).join(" ").endsWith("u10"));
-      await watching.showing.loadEarlier(undefined, 0);
+      await waitFor(() => lines(watching.whole.value).includes("u10"));
+      await watching.transcript.loadBackTo(0);
       const opened = await attached();
-      await opened.showing.loadEarlier(undefined, 0);
+      await opened.transcript.loadBackTo(0);
       const expected = (ids: number[]) => [
         "u1",
         "u2",
@@ -257,7 +254,7 @@ describe("a root's showing in the web page", () => {
     }
   });
 
-  it("pages history newest first, oldest first within a page, each page bounded", async () => {
+  it("pages history either way within its bounds, each page bounded", async () => {
     const value = await setup();
     const backend = await Monchu.open(value.directory, value.faux.provider);
     try {
@@ -274,21 +271,23 @@ describe("a root's showing in the web page", () => {
           );
         return result;
       }, context);
-      const end = (entries.at(-1)?.id ?? 0) + 1;
-      const newest = await root.history(end);
+      const ids = entries.map((entry) => entry.id);
+      const newest = await root.history({});
       expect(newest.more).toBe(true);
       expect(newest.entries.length).toBeLessThan(150);
-      expect(newest.entries.map((entry) => entry.id)).toEqual(
-        entries.slice(-newest.entries.length).map((entry) => entry.id),
-      );
-      const older = await root.history(newest.entries[0]?.id ?? 0);
+      const seen = newest.entries.map((entry) => entry.id);
+      expect(seen).toEqual(ids.toReversed().slice(0, seen.length));
+      const older = await root.history({ maxEntryId: (seen.at(-1) ?? 0) - 1 });
       expect(older.more).toBe(false);
       expect(
-        [...older.entries, ...newest.entries]
-          .filter((entry) => entry.kind === "pi.user")
-          .map((entry) => entry.id),
-      ).toEqual(entries.map((entry) => entry.id));
-      expect(await root.history(0)).toEqual({ entries: [], more: false });
+        [...newest.entries, ...older.entries].flatMap((entry) =>
+          entry.kind === "pi.user" ? [entry.id] : [],
+        ),
+      ).toEqual(ids.toReversed());
+      const [from = 0, to = 0] = [ids[10], ids[19]];
+      const between = await root.history({ minEntryId: from, maxEntryId: to, order: "ascending" });
+      expect(between.entries.map((entry) => entry.id)).toEqual(ids.slice(10, 20));
+      expect(await root.history({ maxEntryId: 0 })).toEqual({ entries: [], more: false });
     } finally {
       await backend.close();
     }

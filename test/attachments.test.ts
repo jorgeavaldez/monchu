@@ -213,19 +213,16 @@ describe("attachments", () => {
       await expect(root.image({ ...place, index: 1 }, false)).rejects.toThrow("No such image");
 
       // History says it the same way.
-      await root.reset(undefined);
-      await waitFor(() => sentImages(following.value.entries).length === 0);
-      const [marker] = following.value.entries;
-      const earlier = await root.history(marker?.id ?? 0);
-      expect(sentImages(earlier.entries)).toHaveLength(3);
-      expect(sentImages(earlier.entries)[0]).toEqual(light);
+      const listed = await root.history({ order: "ascending" });
+      expect(sentImages(listed.entries)).toHaveLength(3);
+      expect(sentImages(listed.entries)[0]).toEqual(light);
       // With their bytes, images fill pages of their own.
       const entries: EntryRecord[] = [];
-      for (let next = marker?.id ?? 0, more = true; more;) {
-        const last = await whole.history(next);
-        entries.unshift(...last.entries);
-        next = last.entries[0]?.id ?? 0;
-        more = last.more;
+      for (let next = 1, more = true; more;) {
+        const some = await whole.history({ minEntryId: next, order: "ascending" });
+        entries.push(...some.entries);
+        next = (some.entries.at(-1)?.id ?? 0) + 1;
+        more = some.more;
       }
       expect(sentImages(entries)[0]).toEqual(stored);
       for (const view of [following, opened, terminalView]) view.dispose();

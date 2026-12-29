@@ -23,6 +23,7 @@ import type { RemoteClient } from "../src/api/remote.ts";
 import { Monchu } from "../src/core/backend.ts";
 import { openModels } from "../src/core/models/index.ts";
 import { attachSocket, socketPath } from "../src/server/socket.ts";
+import { Transcript } from "../src/ui/transcript.ts";
 import {
   cleanup,
   entryProcess,
@@ -111,6 +112,9 @@ async function open(env: Record<string, string> = {}): Promise<Served> {
   client.onReport((report) => reports.push(report));
   const root = await front(client);
   const view = await root.viewState();
+  // As a client holds it: the view brings the newest entries, the transcript keeps them all.
+  const transcript = new Transcript(root, undefined, view.value, () => {});
+  view.subscribe((value) => transcript.merge(value));
   const notices: string[] = [];
   await root.watchNotices((items) => {
     for (const item of items) if (!notices.includes(item.text)) notices.push(item.text);
@@ -125,7 +129,7 @@ async function open(env: Record<string, string> = {}): Promise<Served> {
     reports,
     notices,
     jobEvents,
-    messages: () => view.value.entries.flatMap((entry) => entry.model ?? []),
+    messages: () => transcript.loaded.entries.flatMap((entry) => entry.model ?? []),
     close: async () => {
       view.dispose();
       await attached.close();

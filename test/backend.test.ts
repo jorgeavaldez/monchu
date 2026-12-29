@@ -726,7 +726,7 @@ export default () => {
       expect(contextUsage(state.value)).toMatchObject({ compacted: false });
       expect(contextUsage(state.value).context).toBeGreaterThan(0);
       await (await front(backend)).compact(undefined);
-      await waitFor(() => state.value.entries[0]?.kind === "pi.compaction");
+      await waitFor(() => state.value.entries.some((entry) => entry.kind === "pi.compaction"));
       // The kept reply measured the context the summary replaced.
       expect(state.value.entries.some((entry) => entry.model?.[0]?.role === "assistant")).toBe(
         true,

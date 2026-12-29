@@ -43,12 +43,12 @@ import {
 import {
   type Conversation,
   type ConversationId,
-  type ConversationView,
   createRegistry,
   type EntryRecord,
   Harness,
   type HarnessSettings,
   type JsonObject,
+  type EntryId,
   type Registry,
   type TaskId,
   ToolResultEntry,
@@ -81,8 +81,8 @@ import { createPiTools } from "../src/core/tools/pi-tools.ts";
 import { MemoryStore, Vault } from "../src/core/secrets/vault.ts";
 import { createWorkerTools, WorkersDoc } from "../src/core/agents/workers.ts";
 import { rootRecord, RootsDoc } from "../src/core/agents/root-records.ts";
-import type { Client, RootClient, Watched } from "../src/api/client.ts";
-import { activeWatch, activeWindow } from "../src/core/active-view.ts";
+import type { Client, HistoryQuery, RootClient, Watched } from "../src/api/client.ts";
+import { Transcript, type Loaded } from "../src/ui/transcript.ts";
 import type { Principal } from "../src/api/contract.ts";
 import type { CoreHost, CoreProcess } from "../src/server/host.ts";
 import { serveUpstream } from "../src/server/child.ts";
@@ -1036,33 +1036,53 @@ export async function logText(home: string): Promise<string> {
 }
 
 /**
- * A Durable conversation's view as Monchu's clients follow it (`Watched`): the active context of a window that holds it
- * whole, the current value once soon, then each new one.
+ * A Durable conversation as Monchu's clients show it: what they loaded of it, the current value once soon, then each
+ * new one. `transcript` pages it as they do.
  */
 export async function viewState(
   conversation: Conversation,
   context: Context,
-): Promise<Watched<ConversationView>> {
-  const watch = activeWatch(
-    await conversation.watch(context, await activeWindow(conversation, context)),
-  );
-  const listeners = new Set<(value: ConversationView) => void>();
-  watch.start((value) => {
-    for (const listener of listeners) listener(value);
+): Promise<Watched<Loaded> & { transcript: Transcript }> {
+  const watch = await conversation.watch(context);
+  const listeners = new Set<(value: Loaded) => void>();
+  const tell = () => {
+    for (const listener of listeners) listener(transcript.loaded);
+  };
+  const isEntryId = (id: number | undefined): id is EntryId => id !== undefined;
+  const history = async ({ minEntryId, maxEntryId, order }: HistoryQuery) => {
+    const page = await conversation.entries(
+      {
+        ...(isEntryId(minEntryId) ? { minEntryId } : {}),
+        ...(isEntryId(maxEntryId) ? { maxEntryId } : {}),
+        ...(order === undefined ? {} : { order }),
+      },
+      50,
+      undefined,
+      context,
+    );
+    return { entries: page.items, more: page.next !== undefined };
+  };
+  const transcript = new Transcript({ history }, undefined, watch.value, tell);
+  watch.start(async (call) => {
+    if (call.kind !== "value") return;
+    transcript.merge(call.value);
+    tell();
   });
   return {
+    transcript,
     get value() {
-      return watch.value;
+      return transcript.loaded;
     },
     subscribe(listener) {
       listeners.add(listener);
       queueMicrotask(() => {
-        if (listeners.has(listener)) listener(watch.value);
+        if (listeners.has(listener)) listener(transcript.loaded);
       });
       return () => listeners.delete(listener);
     },
     dispose() {
       listeners.clear();
+      transcript.close();
       void watch.stop();
     },
   };

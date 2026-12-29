@@ -18,8 +18,9 @@ import {
 } from "../api/notices.ts";
 import { addressable, sentAt } from "../api/messages.ts";
 import { clock, ShortIds, stamp } from "../ui/ids.ts";
-import { parseShortId } from "../api/ids.ts";
+import { parseShortId, shortId } from "../api/ids.ts";
 import { presentation } from "../ui/state.ts";
+import type { Loaded, Missing } from "../ui/transcript.ts";
 import { UserAttachments } from "./attachments.tsx";
 import { ranges } from "./fuzzy.ts";
 import { Markdown } from "./markdown.tsx";
@@ -37,8 +38,8 @@ import {
   pins,
   rootId,
   shown as shownName,
-  earlier as earlierOf,
-  loadEarlier,
+  loadMore,
+  pages as pagesOf,
   whole,
   type Filter,
   type Notice,
@@ -543,6 +544,60 @@ function NoticeLine({ item }: { item: Notice }) {
   );
 }
 
+/**
+ * What the page hasn't loaded, where it belongs in the stream: older history at the top, or what a dropped link missed.
+ * It loads as the reader nears it, a page at a time, while it stays in sight; a failure waits for a tap.
+ */
+function More({ row, name }: { row: Missing; name: string | undefined }) {
+  const loading = useSignal(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const load = async () => {
+    if (loading.peek()) return false;
+    loading.value = true;
+    const loaded = await loadMore(name, row);
+    loading.value = false;
+    return loaded;
+  };
+  useEffect(() => {
+    const element = button.current;
+    if (element === null) return;
+    let watching = true;
+    const near = new IntersectionObserver(
+      (seen) => {
+        if (!seen.some((each) => each.isIntersecting)) return;
+        void load().then((loaded) => {
+          // Still in sight once the page shows: observing again reports it again.
+          if (loaded)
+            requestAnimationFrame(() => {
+              if (!watching) return;
+              near.unobserve(element);
+              near.observe(element);
+            });
+        });
+      },
+      { root: element.closest(".transcript"), rootMargin: "600px 0px 0px 0px" },
+    );
+    near.observe(element);
+    return () => {
+      watching = false;
+      near.disconnect();
+    };
+  }, [row]);
+  const what = row.kind === "earlier" ? "earlier" : "missed";
+  return (
+    <button
+      type="button"
+      class="earlier"
+      ref={button}
+      aria-label={`${what} messages`}
+      aria-busy={loading.value}
+      onClick={() => void load()}
+    >
+      {loading.value ? "⋯" : what}
+    </button>
+  );
+}
+
 /** Notices placed by time in a conversation they weren't posted beside, kept so later entries always go below them. */
 const placed = new WeakMap<Notice, Map<ConversationView["conversation"]["id"], number>>();
 
@@ -767,21 +822,18 @@ offerRows(feedRows);
 
 /** The front's open asks, newest first, by short id with their first words: what `/reply` completes. */
 export function openAsks(): { code: string; text: string }[] {
-  const state = whole(undefined)?.value;
-  const ids = state === undefined ? undefined : shortIds.get(state.conversation.id);
-  if (state === undefined || ids === undefined) return [];
-  const open = new Set(
-    inbox.value
-      .filter((item) => item.kind === "ask" && item.state === "open")
-      .map((item) => item.entry),
-  );
-  return state.entries
-    .filter((entry) => open.has(entry.id))
-    .toReversed()
-    .map((entry) => ({
-      code: ids.split(entry.id).code,
-      text: searchText(entry).text.replace(/\s+/g, " "),
-    }));
+  const said = new Map(whole(undefined)?.value.entries.map((entry) => [entry.id, entry]));
+  return inbox.value
+    .filter((item) => item.kind === "ask" && item.state === "open")
+    .toSorted((x, y) => y.entry - x.entry)
+    .map((item) => {
+      // One from before what the page loaded has its headline.
+      const entry = said.get(item.entry);
+      return {
+        code: shortId(item.entry),
+        text: entry === undefined ? item.headline : searchText(entry).text.replace(/\s+/g, " "),
+      };
+    });
 }
 
 /** How the shown transcript scrolls for an action; set while one is on screen. */
@@ -797,7 +849,8 @@ const AT_END = 48;
 let placeRead = false;
 
 /** One conversation's transcript; keyed by the conversation, so another one starts at its end. */
-export function Transcript({ view, front }: { view: ConversationView; front: boolean }) {
+export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
+  const name = shownName.peek();
   // The front's stream is the root's inbox: each reply's label, and the person's filter.
   const items = new Map(front ? inbox.value.map((item) => [item.entry, item]) : []);
   const shownFilter = front ? filter.value : {};
@@ -834,7 +887,16 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
     }
   };
   let kept = 0;
-  for (const entry of view.entries) {
+  for (const row of view.rows) {
+    if (row.kind !== "entry") {
+      if (row.kind === "gap") flush(row.after + 1);
+      if (!filtered)
+        nodes.push(
+          <More key={row.kind === "gap" ? `gap:${row.upTo}` : "earlier"} row={row} name={name} />,
+        );
+      continue;
+    }
+    const { entry } = row;
     if (entry.head === undefined) flush(entry.id);
     const calls =
       entry.kind === "pi.assistant"
@@ -862,10 +924,7 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
   }
   flush(Infinity);
   const live = presentation(view);
-  const name = shownName.peek();
-  const history = earlierOf(name)?.value;
   const main = useRef<HTMLElement>(null);
-  const earliest = useRef<HTMLButtonElement>(null);
   // Follow the newest line while the reader is at it. Reading back (a wheel, drag, touch or key scroll up) stops that
   // and never moves the view again until they scroll back down to the end or tap the pill; layout alone never stops it.
   const follow = useRef({
@@ -879,15 +938,23 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
   follow.current.newest = Math.max(0, ...order);
   /** The newest item when the reader left the end; undefined while following. */
   const left = useSignal<number | undefined>(undefined);
-  /** The reader's distance from the end as older history comes in above them, to keep them there once it shows. */
-  const held = useRef<number | undefined>(undefined);
-  const shownHistory = useRef(history?.entries);
-  if (history?.entries !== shownHistory.current) {
-    shownHistory.current = history?.entries;
-    // Measured as the page renders, before the new entries are in the DOM.
+  /** What the reader has at the top of the view as a page comes in, and where, to keep it there once the page shows. */
+  const held = useRef<{ element: Element; top: number } | undefined>(undefined);
+  const pages = pagesOf(name)?.value;
+  const shownPages = useRef(pages);
+  if (pages !== shownPages.current) {
+    shownPages.current = pages;
+    // Measured as the page renders, before the new entries are in the DOM. A context's mark may move as they come.
     const element = main.current;
-    if (element !== null && left.peek() !== undefined)
-      held.current = element.scrollHeight - element.scrollTop;
+    if (element !== null && left.peek() !== undefined) {
+      const top = element.getBoundingClientRect().top;
+      for (const child of element.children) {
+        const box = child.getBoundingClientRect();
+        if (box.bottom <= top || child.matches(".earlier, .context")) continue;
+        held.current = { element: child, top: box.top };
+        break;
+      }
+    }
   }
   const toEnd = () => {
     const element = main.current;
@@ -947,7 +1014,7 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
       // A place in history from before the view comes back once it is loaded back to.
       const older = parseShortId(id.slice(2));
       if (conversation === String(view.conversation.id) && !restore() && older !== undefined)
-        void loadEarlier(name, older).then(() => requestAnimationFrame(restore));
+        void loadMore(name, older).then(() => requestAnimationFrame(restore));
     }
     // Hidden (a phone may drop it from there) or leaving.
     const keep = (event: Event) => {
@@ -985,7 +1052,7 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
       if (!retry) return;
       if (filtered) run("feed.clear");
       const id = parseShortId(code);
-      void (id === undefined ? Promise.resolve() : loadEarlier(name, id)).then(() =>
+      void (id === undefined ? Promise.resolve() : loadMore(name, id)).then(() =>
         requestAnimationFrame(() => jump(code, false)),
       );
       return;
@@ -993,46 +1060,27 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
     reading();
     target.scrollIntoView({ block: "center" });
   };
-  // Older history loads as the reader nears the top, a page at a time, while the top stays in sight. A filter loads
-  // just what it counts instead (below).
-  useEffect(() => {
-    const element = main.current;
-    const sentinel = earliest.current;
-    if (element === null || sentinel === null) return;
-    const near = new IntersectionObserver(
-      (seen) => {
-        if (!seen.some((each) => each.isIntersecting)) return;
-        void loadEarlier(name).then((loaded) => {
-          // Still in sight once the page shows: observing again reports it again. A failure waits for a tap.
-          if (loaded)
-            requestAnimationFrame(() => {
-              near.unobserve(sentinel);
-              near.observe(sentinel);
-            });
-        });
-      },
-      { root: element, rootMargin: "600px 0px 0px 0px" },
-    );
-    near.observe(sentinel);
-    return () => near.disconnect();
-  }, [history?.more === true && !filtered]);
-  // The page arrived above the reader: put them back where they were, before it paints.
+  // A page came in above the reader: put them back where they were, before it paints.
   useLayoutEffect(() => {
-    const element = main.current;
-    const from = held.current;
-    if (element === null || from === undefined) return;
+    const kept = held.current;
     held.current = undefined;
-    if (left.peek() !== undefined) element.scrollTop = element.scrollHeight - from;
-  }, [history?.entries]);
-  // The front's filter shows every message it counts: history is loaded back to the oldest of them.
-  const wanted = filtered
-    ? Math.min(
-        ...inbox.value.filter((item) => labeled(shownFilter, item)).map((item) => item.entry),
-      )
-    : Infinity;
+    if (main.current === null || !kept?.element.isConnected || left.peek() === undefined) return;
+    main.current.scrollTop += kept.element.getBoundingClientRect().top - kept.top;
+  }, [pages]);
+  // The front's filter shows every message it counts: history is loaded back to the oldest of them, under the replies
+  // lens to what the front said before it, as its question is after that; and again when a dropped link leaves a new gap.
+  const counted = inbox.value
+    .filter((item) => labeled(shownFilter, item))
+    .map((item) => item.entry);
+  const oldest = filtered ? Math.min(...counted) : Infinity;
+  const wanted =
+    shownFilter.kind === "reply"
+      ? (inbox.value.findLast((item) => item.entry < oldest)?.entry ?? oldest)
+      : oldest;
+  const missed = view.rows.findLast((row) => row.kind === "gap")?.upTo;
   useEffect(() => {
-    if (Number.isFinite(wanted)) void loadEarlier(name, wanted);
-  }, [wanted]);
+    if (Number.isFinite(oldest)) void loadMore(name, wanted);
+  }, [wanted, missed]);
   useEffect(() => {
     const scroll = (kind: ScrollKind, step: 1 | -1) => {
       const element = main.current;
@@ -1138,18 +1186,6 @@ export function Transcript({ view, front }: { view: ConversationView; front: boo
           toEnd();
       }}
     >
-      {history?.more === true && !filtered ? (
-        <button
-          type="button"
-          class="earlier"
-          ref={earliest}
-          aria-label="earlier messages"
-          aria-busy={history.loading}
-          onClick={() => void loadEarlier(name)}
-        >
-          {history.loading ? "⋯" : "earlier"}
-        </button>
-      ) : null}
       {nodes}
       {live.partial && !filtered ? (
         <div class="assistant live">

@@ -28,6 +28,7 @@ import { imageLimits } from "@earendil-works/pi-durable/tools";
 import type { Attachment, ImagePlace } from "../api/attachments.ts";
 import type {
   HistoryPage,
+  HistoryQuery,
   ModelChoice,
   ModelPick,
   QueueChange,
@@ -43,7 +44,6 @@ import {
   type OnAbort,
   type WhenBusy,
 } from "../api/notices.ts";
-import { activeWatch, activeWindow, type ActiveWatch } from "./active-view.ts";
 import { attachedInput, storeAttachment, writeUpload, type ImageInput } from "./attachments.ts";
 import { GoalsDoc, GOALS_COMPACTION_FOCUS, type Goal } from "./agents/goals.ts";
 import { rootRecord, RootsDoc, type RootRecord } from "./agents/root-records.ts";
@@ -255,10 +255,14 @@ export class Front implements RootClient {
 
   /** Read-only committed conversation state; showing it marks this root seen while it stays attached. */
   async viewState(workerName?: string): Promise<Watched<ConversationView>> {
-    const watch = await this.viewWatch(workerName);
+    const conversation = await this.target(workerName);
+    const watch = await conversation.watch(context);
+    // Showing it marks this root seen until it is disposed.
+    const release = this.host.show((await this.conversation()).id);
     const listeners = new Set<(value: ConversationView) => void>();
-    watch.start((value) => {
-      for (const listener of listeners) listener(value);
+    let disposed = false;
+    watch.start(async (call) => {
+      if (call.kind === "value") for (const listener of listeners) listener(call.value);
     });
     return {
       get value() {
@@ -273,41 +277,46 @@ export class Front implements RootClient {
       },
       dispose() {
         listeners.clear();
+        if (!disposed) release();
+        disposed = true;
         void watch.stop();
       },
     };
   }
 
-  async history(before: number, workerName?: string, placedImages = false): Promise<HistoryPage> {
+  async history(
+    query: HistoryQuery,
+    workerName?: string,
+    placedImages = false,
+  ): Promise<HistoryPage> {
     const conversation = await this.target(workerName);
-    const newest = before - 1;
-    if (!isEntryId(newest)) return { entries: [], more: false };
+    const { minEntryId: from, maxEntryId: to, order = "descending" } = query;
+    if (to !== undefined && !isEntryId(to)) return { entries: [], more: false };
+    const scan = {
+      order,
+      ...(from !== undefined && isEntryId(from) ? { minEntryId: from } : {}),
+      ...(to === undefined ? {} : { maxEntryId: to }),
+    };
     const entries: EntryRecord[] = [];
     let bytes = 0;
     let cursor: Parameters<Conversation["entries"]>[2];
     for (;;) {
-      const page = await conversation.entries(
-        { maxEntryId: newest },
-        HISTORY_ENTRIES,
-        cursor,
-        context,
-      );
+      const page = await conversation.entries(scan, HISTORY_ENTRIES, cursor, context);
       for (const [index, stored] of page.items.entries()) {
         // The system prompt each context starts with shows nowhere, and is most of a long history's bytes.
         if (stored.kind === "pi.system") continue;
         const entry = placedImages ? placeImages(stored) : stored;
         const size = JSON.stringify(entry).length;
-        if (entries.length > 0 && bytes + size > HISTORY_BYTES)
-          return { entries: entries.toReversed(), more: true };
+        if (entries.length > 0 && bytes + size > HISTORY_BYTES) return { entries, more: true };
         entries.push(entry);
         bytes += size;
         if (entries.length >= HISTORY_ENTRIES)
           return {
-            entries: entries.toReversed(),
+            entries,
             more: index < page.items.length - 1 || page.next !== undefined,
           };
       }
-      if (page.next === undefined) return { entries: entries.toReversed(), more: false };
+      if (page.next === undefined) return { entries, more: false };
       cursor = page.next;
     }
   }
@@ -325,10 +334,9 @@ export class Front implements RootClient {
     return storedImage(this.host.home, found.items[0], index, thumbnail);
   }
 
-  /** The same view as an exact-frame watch with its delta ops, for remote clients; marks the root seen while it runs. */
   /**
-   * Attaches `observer` to the view of the front, or of one of its workers, through the window of its active context
-   * (clients show it with `activeView`). Showing it marks this root seen until it is detached.
+   * Attaches `observer` to the view of the front, or of one of its workers, for remote clients: Durable's window with
+   * the operations of each commit. Showing it marks this root seen until it is detached.
    */
   async observeView(
     workerName: string | undefined,
@@ -340,7 +348,6 @@ export class Front implements RootClient {
       conversation.id,
       observer,
       context,
-      await activeWindow(conversation, context),
     );
     const release = this.host.show((await this.conversation()).id);
     let detached = false;
@@ -350,26 +357,6 @@ export class Front implements RootClient {
         if (!detached) release();
         detached = true;
         observation.detach();
-      },
-    };
-  }
-
-  async viewWatch(workerName?: string): Promise<ActiveWatch> {
-    const conversation = await this.target(workerName);
-    const watch = activeWatch(
-      await conversation.watch(context, await activeWindow(conversation, context)),
-    );
-    const release = this.host.show((await this.conversation()).id);
-    let stopped = false;
-    return {
-      get value() {
-        return watch.value;
-      },
-      start: (listener) => watch.start(listener),
-      stop: () => {
-        if (!stopped) release();
-        stopped = true;
-        return watch.stop();
       },
     };
   }

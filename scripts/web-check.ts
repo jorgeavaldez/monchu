@@ -3787,6 +3787,46 @@ async function journeys(
   );
 
   await journey(
+    "long history: a reload shows only the newest entries, and scrolling back loads the rest above the reader's line",
+    async () => {
+      const rows = `document.querySelectorAll(".transcript .tool").length`;
+      await browser("reload");
+      await browser("wait", ".transcript .earlier");
+      const opened = Number(await page(rows));
+      // The journeys before this one ran more tool calls than a window of the conversation holds.
+      check(opened > 0 && opened <= 100, `the page opened with ${opened} tool rows`);
+      await browser("focus", ".transcript");
+      // Each frame, where a line the reader has sits, and how many rows are loaded.
+      await page(`(() => {
+        const main = document.querySelector(".transcript");
+        const line = main.querySelector(".tool");
+        window.frames = [];
+        const frame = () => {
+          window.frames.push([line.getBoundingClientRect().top, ${rows}]);
+          requestAnimationFrame(frame);
+        };
+        frame();
+      })()`);
+      let shown = opened;
+      for (let pages = 0; pages < 3; pages++) {
+        await browser("press", "Home");
+        await browser("wait", "--fn", `${rows} > ${shown}`);
+        shown = Number(await page(rows));
+      }
+      // The key's own smooth scroll goes on meanwhile, a part of a screen a frame; the rows added are screens of them.
+      const moved = Number(
+        await page(
+          `Math.max(...window.frames.map(([top, count], at) => at > 0 && count > window.frames[at - 1][1] ? Math.abs(top - window.frames[at - 1][0]) : 0))`,
+        ),
+      );
+      check(moved < HEIGHT / 2, `the reader's line moved ${moved} px as history loaded above it`);
+      await capture("long-history", home, origin);
+      await browser("press", "End");
+      return `a reload opened on ${opened} tool rows; scrolling back loaded ${shown}, the reader's line staying put`;
+    },
+  );
+
+  await journey(
     "restart: /restart brings the page back connected on the same transcript",
     async () => {
       const replies = `document.querySelectorAll(".assistant:not(.live)").length`;
@@ -3845,6 +3885,70 @@ async function journeys(
   if (ready[1] !== undefined) report.metrics["page.readyWarmMs"] = ready[1];
 
   // Last, since a server that goes away fills the console with failed connections.
+  await journey(
+    "missed: what was said while the page was away longer than a window of it comes in where it belongs",
+    async () => {
+      const live = `document.querySelector('.link[data-state="live"]') !== null`;
+      await browser("wait", "--fn", live);
+      await browser("fill", "textarea", "before going away");
+      await browser("press", "Enter");
+      await browser(
+        "wait",
+        "--fn",
+        `[...document.querySelectorAll(".assistant:not(.live)")].some((item) => item.textContent.includes("before going away"))`,
+      );
+      // The page's dials go nowhere until it may come back; what it shows last marks where it left off.
+      await page(`(() => {
+        window.webCheckMark = 1;
+        window.away = true;
+        window.WebSocket = new Proxy(window.WebSocket, {
+          construct: (target, [url, ...rest]) => new target(window.away ? "ws://127.0.0.1:9/" : url, ...rest),
+        });
+        window.kept = [...document.querySelectorAll(".transcript .assistant")].at(-1);
+      })()`);
+      await server.stop();
+      await server.start();
+      const id = text(await page(`new URLSearchParams(location.search).get("root")`));
+      const attached = await attachSocket(socketPath(home), (error) =>
+        console.error(error.message),
+      );
+      if (attached === undefined) throw new Error("the client that goes on couldn't connect");
+      try {
+        const root = attached.client.root(await attached.client.findRoot(id));
+        const view = await root.viewState();
+        for (let round = 0; round < 3; round++) {
+          await root.submit("tools 40", `missed-${round}`, "followUp");
+          const deadline = Date.now() + 20_000;
+          let done = false;
+          while (!done) {
+            if (Date.now() > deadline) throw new Error("the faux tools never finished");
+            await new Promise((next) => setTimeout(next, 50));
+            const { docs, entries } = view.value;
+            const last = entries.at(-1);
+            done = last?.kind === "pi.assistant" && docs["pi.live"]?.run === undefined;
+          }
+        }
+        view.dispose();
+      } finally {
+        await attached.close();
+      }
+      await page("window.away = false");
+      await browser("wait", "--fn", live);
+      // More than a window holds, so the page reads the start of it from history, as it is near enough to the end.
+      const rows = `[...document.querySelectorAll(".transcript .tool")].filter((item) => window.kept.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING).length`;
+      await browser("wait", "--fn", `${rows} >= 120`);
+      check(Number(await page(rows)) === 120, "a tool call shows twice");
+      check(
+        (await page(`document.querySelector('[aria-label="missed messages"]') === null`)) === true,
+        "something still shows as missed",
+      );
+      check((await page("window.webCheckMark")) === 1, "the page reloaded");
+      await capture("missed", home, origin);
+      await browser("press", "End");
+      return "120 tool calls ran while it was away; all came in after where it left off, in the same page";
+    },
+  );
+
   await journey(
     "link: the server goes away and comes back; the page redials in place, and after it gave up reloads once",
     async () => {

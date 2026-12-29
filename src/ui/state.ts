@@ -1,6 +1,7 @@
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, JsonObject } from "@earendil-works/pi-durable";
 import { parseAttachmentsNote } from "../api/attachments.ts";
+import { contextMarker } from "./transcript.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 
 /** Narrow the JSON document boundary before reading presentation fields. */
@@ -103,8 +104,8 @@ export function presentation(view: ConversationView) {
 }
 
 /**
- * Token use of the active context, as Pi's footer shows it; `context` is undefined until a reply measures it, and
- * `compacted` says it is unknown because a compaction replaced the context the last reply measured.
+ * Token use as Pi's footer shows it: the conversation's totals, and `context`, the active context's size, undefined
+ * until a reply measures it; `compacted` says it is unknown because a compaction replaced the context the last reply measured.
  */
 export type ContextUsage = {
   input: number;
@@ -149,48 +150,50 @@ export function lastActive(view: ConversationView): number | undefined {
   return undefined;
 }
 
-const usages = new WeakMap<readonly EntryRecord[], ContextUsage>();
+const sizes = new WeakMap<readonly EntryRecord[], Pick<ContextUsage, "context" | "compacted">>();
 
 /**
- * Token totals of the replies in the active context, and its size as Durable's compaction measures it: the newest
- * reply's usage plus estimates of the messages after it. Only a reply appended after the head marker measured the
- * active context; replies kept from before a compaction measured the old one, so the size stays unknown until the
- * next reply. Views share unchanged entry arrays, so each is read once.
+ * The active context's size as Durable's compaction measures it: the newest reply's usage plus estimates of the
+ * messages after it. Only a reply appended after the newest context marker measured it; replies kept from before a
+ * compaction measured the old one, so the size stays unknown until the next reply. A view's window holds both, or only
+ * entries after the marker. Views share unchanged entry arrays, so each is read once.
  */
-export function contextUsage(view: ConversationView): ContextUsage {
-  const cached = usages.get(view.entries);
+function contextSize(entries: readonly EntryRecord[]): Pick<ContextUsage, "context" | "compacted"> {
+  const cached = sizes.get(entries);
   if (cached !== undefined) return cached;
-  const usage: ContextUsage = {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    context: undefined,
-    compacted: false,
-  };
-  const marker = view.entries[0]?.head === undefined ? undefined : view.entries[0];
+  const marker = contextMarker(entries);
+  let context: number | undefined;
   let trailing = 0;
-  for (const entry of view.entries.toReversed())
+  for (const entry of entries.toReversed()) {
+    if (entry === marker || context !== undefined) break;
     for (const message of (entry.model ?? []).toReversed()) {
-      if (message.role === "assistant") {
-        usage.input += message.usage.input;
-        usage.output += message.usage.output;
-        usage.cacheRead += message.usage.cacheRead;
-        usage.cacheWrite += message.usage.cacheWrite;
-        if (
-          usage.context === undefined &&
-          (marker === undefined || entry.id > marker.id) &&
-          requestTokens(message.usage) > 0
-        )
-          usage.context = requestTokens(message.usage) + trailing;
+      if (message.role === "assistant" && requestTokens(message.usage) > 0) {
+        context = requestTokens(message.usage) + trailing;
+        break;
       }
-      if (usage.context === undefined) trailing += estimate(message);
+      trailing += estimate(message);
     }
+  }
   // A reset marker heads itself; a compaction marker heads the first entry it kept.
-  usage.compacted =
-    usage.context === undefined && marker !== undefined && marker.head !== marker.id;
-  usages.set(view.entries, usage);
-  return usage;
+  const size = {
+    context,
+    compacted: context === undefined && marker !== undefined && marker.head !== marker.id,
+  };
+  sizes.set(entries, size);
+  return size;
+}
+
+/** The conversation's token totals, as Durable counts them over its whole life, and its context's size. */
+export function contextUsage(view: ConversationView): ContextUsage {
+  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const spent of Object.values(object(view.docs["pi.usage"]?.models) ?? {})) {
+    const usage = object(spent);
+    totals.input += Number(usage?.input ?? 0);
+    totals.output += Number(usage?.output ?? 0);
+    totals.cacheRead += Number(usage?.cacheRead ?? 0);
+    totals.cacheWrite += Number(usage?.cacheWrite ?? 0);
+  }
+  return { ...totals, ...contextSize(view.entries) };
 }
 
 /** A duration compactly: 40s, 12m, 3h, 5d. */

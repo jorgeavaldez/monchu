@@ -36,12 +36,8 @@ import { UserMessageComponent } from "./components/user-message.ts";
 import { WorkerMessageComponent } from "./components/worker-message.ts";
 import { EntryStamp, shortIdLabel } from "./components/entry-stamp.ts";
 import { getMarkdownTheme, getSelectListTheme, theme } from "./theme/theme.ts";
-import type { AuthPrompt } from "@earendil-works/pi-ai";
-import {
-  CompactionEntry,
-  type ConversationView,
-  type EntryRecord,
-} from "@earendil-works/pi-durable";
+import type { AuthPrompt, ToolResultMessage } from "@earendil-works/pi-ai";
+import { CompactionEntry, type EntryRecord, type TranscriptItem } from "@earendil-works/pi-durable";
 import {
   CombinedAutocompleteProvider,
   Container,
@@ -80,6 +76,7 @@ import {
 } from "../api/notices.ts";
 import { clientCommands } from "../ui/commands.ts";
 import { presentation, type QueuedItem } from "../ui/state.ts";
+import { contextMarker, type Loaded, type Missing } from "../ui/transcript.ts";
 
 /**
  * What a chat notice reports: Monchu's own status, the startup header, or input delivered to a worker. A delivery says
@@ -302,13 +299,27 @@ class QueuePanel implements Component, Focusable {
   invalidate(): void {}
 }
 
+/** Where the rows that move or go as more loads sit: each by the entry before it. */
+function places(rows: readonly TranscriptItem[]): string {
+  let before = 0;
+  const found: string[] = [];
+  for (const row of rows) {
+    if (row.kind === "entry" && row.entry.head === undefined) before = row.entry.id;
+    else
+      found.push(
+        `${row.kind === "entry" ? row.entry.id : row.kind === "gap" ? `gap ${row.upTo}` : "earlier"}@${before}`,
+      );
+  }
+  return found.join();
+}
+
 /**
  * The chat document. Layout renders the whole scroll content every frame, so re-rendering every entry made each
  * frame cost grow with the conversation. Children before the settled index keep their lines per width until
- * `changed` names one of them or the tree is invalidated; later children render every frame. Every entry stays
- * mounted, so scrollback, selection, and search still reach the whole conversation.
+ * `changed` names one of them or the tree is invalidated; later children render every frame. Every loaded entry stays
+ * mounted, so scrollback, selection, and search reach all of them.
  */
-class Transcript extends Container {
+class Chat extends Container {
   private settled = 0;
   private cache: { width: number; lines: string[]; heights: number[] } | undefined;
   private live: { width: number; heights: number[] } | undefined;
@@ -324,6 +335,48 @@ class Transcript extends Container {
     if (this.cache === undefined) return;
     const index = this.children.lastIndexOf(child);
     if (index !== -1 && index < this.cache.heights.length) this.cache = undefined;
+  }
+
+  /** The children `build` adds, kept out of the chat. */
+  collect(build: () => void): Component[] {
+    const kept = this.children;
+    this.children = [];
+    try {
+      build();
+      return this.children;
+    } finally {
+      this.children = kept;
+    }
+  }
+
+  /** Puts `added` before the child `next`, or at the end. */
+  insert(added: readonly Component[], next: Component | undefined): void {
+    const index = next === undefined ? -1 : this.children.indexOf(next);
+    this.children.splice(index === -1 ? this.children.length : index, 0, ...added);
+    this.cache = undefined;
+  }
+
+  /** The row a child starts at, as last rendered. */
+  top(child: Component): number | undefined {
+    const index = this.children.indexOf(child);
+    if (index === -1 || this.live === undefined || this.cache === undefined) return undefined;
+    let top = 0;
+    for (let at = 0; at < index; at++)
+      top += this.cache.heights[at] ?? this.live.heights[at - this.cache.heights.length] ?? 0;
+    return top;
+  }
+
+  /** `top` of every child. */
+  tops(): Map<Component, number> {
+    const tops = new Map<Component, number>();
+    if (this.live === undefined || this.cache === undefined) return tops;
+    const heights = [...this.cache.heights, ...this.live.heights];
+    let top = 0;
+    for (const [index, child] of this.children.entries()) {
+      tops.set(child, top);
+      top += heights[index] ?? 0;
+    }
+    return tops;
   }
 
   override invalidate(): void {
@@ -387,6 +440,31 @@ class Transcript extends Container {
   }
 }
 
+/** The chat's viewport: it follows the newest line until the reader scrolls back, and says when it moved. */
+class ChatView extends ScrollView {
+  private readonly moved: () => void;
+
+  constructor(chat: Chat, moved: () => void) {
+    super(chat, { follow: "end", primary: true, overscroll: "chain" });
+    this.moved = moved;
+  }
+
+  override updateLayout(
+    contentHeight: number,
+    viewportHeight: number,
+    requestRender: () => void,
+  ): void {
+    super.updateLayout(contentHeight, viewportHeight, requestRender);
+    this.moved();
+  }
+
+  /** Shows row `top` of content that is now `contentHeight` rows, without following its end. */
+  hold(top: number, contentHeight: number, requestRender: () => void): void {
+    super.updateLayout(contentHeight, this.viewportHeight, requestRender);
+    this.scrollTo(top, { disableFollow: true });
+  }
+}
+
 /** Input editing stays local, but secret contents are never rendered or added to editor history. */
 class SecretInput extends Input {
   override render(width: number): string[] {
@@ -410,12 +488,16 @@ type Handlers = {
   editQueued(id: number, change: QueueChange): void;
   abort(): void;
   exit(): void;
+  /** The reader nears entries the client hasn't loaded: load a page of them. False when it failed. */
+  loadMore?(row: Missing): Promise<boolean>;
+  /** The reader opens search: load the context the model sees. */
+  loadContext?(): void;
 };
 
 /** Pi's viewport/editor/message components over committed Durable views. No agent loop lives here. */
 export class MonchuTui {
   readonly ui: TuiAltScreen;
-  private readonly chat = new Transcript();
+  private readonly chat = new Chat();
   private readonly workers = new Container();
   private readonly queue = new Container();
   private readonly status = new Container();
@@ -424,7 +506,7 @@ export class MonchuTui {
   private readonly editorContainer = new Container();
   private readonly footer = new Footer();
   private readonly editor: Editor;
-  private readonly transcript: ScrollView;
+  private readonly transcript: ChatView;
   private readonly tools = new Map<string, ToolExecutionComponent>();
   private readonly cards: ToolExecutionComponent[] = [];
   private readonly workerMessages: WorkerMessageComponent[] = [];
@@ -434,13 +516,28 @@ export class MonchuTui {
   private readonly posted: { text: string; kind: NoticeKind }[] = [];
   /** Placed notices, each after the entry it follows; `undefined` when no entry was shown. */
   private readonly notices: { text: string; kind: NoticeKind; after: number | undefined }[] = [];
-  private renderedIds: number[] = [];
+  /** Each entry in the chat, with its first child there; `undefined` when it draws nothing of its own. */
+  private readonly rendered = new Map<number, Component | undefined>();
+  /** The last entry in the chat, which notices posted now follow, and the newest one seen. */
+  private last: number | undefined;
+  private newest = 0;
+  /** What moves or goes as more loads: context marks and rows for what isn't loaded, and where each was placed. */
+  private loose: Component[] = [];
+  private loosePlaces = "";
+  private readonly missing = new Map<Component, Missing>();
+  private loadingMore = false;
+  private searching = false;
+  /** Where the reader was when a page failed to load: it is asked for again once they move. */
+  private failedAt: number | undefined;
+  /** Results shown without their call, which a page not loaded yet has. */
+  private readonly orphans = new Map<
+    string,
+    { card: ToolExecutionComponent; message: ToolResultMessage; entry: number }
+  >();
   // The shown entries' short ids, and the chat child that renders each, to repaint one whose unique prefix grows.
   private readonly ids = new ShortIds();
   private readonly labeled = new Map<string, Component>();
-  /** The shown conversation's messages, oldest first: what `/pin` completes. */
-  private messages: EntryRecord[] = [];
-  private applied: ConversationView | undefined;
+  private applied: Loaded | undefined;
   private workersLine = "";
   private streaming: Container | undefined;
   private streamingText = "";
@@ -494,11 +591,7 @@ export class MonchuTui {
       handlers.submit(text, this.mode, this.takeFiles());
     };
     this.editorContainer.addChild(this.editor);
-    this.transcript = new ScrollView(this.chat, {
-      follow: "end",
-      primary: true,
-      overscroll: "chain",
-    });
+    this.transcript = new ChatView(this.chat, () => this.loadNear());
     const dock = new VStack([
       { component: this.workers, shrink: 1, minSize: 0 },
       { component: this.queue, shrink: 1, minSize: 0 },
@@ -850,7 +943,8 @@ export class MonchuTui {
   /** The shown conversation's messages whose id starts with `prefix`, newest first, with who sent them and their start. */
   private pinCompletions(prefix: string): { value: string; label: string; description: string }[] {
     const typed = prefix.trim().toLowerCase();
-    return this.messages
+    return (this.applied?.entries ?? [])
+      .filter(addressable)
       .toReversed()
       .map((entry) => ({ code: shortId(entry.id), message: messageOf(entry) }))
       .filter(({ code }) => code.startsWith(typed))
@@ -1062,36 +1156,38 @@ export class MonchuTui {
     this.ui.requestRender();
   }
 
-  apply(view: ConversationView, selected?: string, force = false): void {
+  apply(view: Loaded, selected?: string, force = false): void {
     // Worker revisions re-show the unchanged root view; skip the full-frame render it would cost.
     if (!force && view === this.applied) return;
-    this.applied = view;
     const state = presentation(view);
     this.cwd = state.cwd ?? this.cwd;
-    let rebuilt =
+    const same = this.conversationId === view.conversation.id;
+    const end = view.rows.findLastIndex(
+      (row) => row.kind === "entry" && this.rendered.has(row.entry.id),
+    );
+    const added = view.rows.slice(end + 1);
+    const rebuilt =
       force ||
-      this.conversationId !== view.conversation.id ||
-      this.renderedIds.some((id, index) => view.entries[index]?.id !== id);
-    // A compaction commits a new head marker; a summary already shown, or shown on opening, is not news.
-    const head = view.entries[0];
+      !same ||
+      (this.streaming !== undefined &&
+        // The streamed reply was dropped, or its entry is among those a lost link missed.
+        ((state.partial === undefined &&
+          !added.some((row) => row.kind === "entry" && row.entry.kind === "pi.assistant")) ||
+          added.some((row) => row.kind === "gap")));
+    // A compaction commits a context marker; one already shown, or shown on opening or as history loads, is not news.
+    const mark = contextMarker(view.entries);
     const compacted =
-      CompactionEntry.is(head) &&
-      this.conversationId === view.conversation.id &&
-      this.renderedIds.length > 0 &&
-      !this.renderedIds.includes(head.id)
-        ? head.data.reason
+      same && this.rendered.size > 0 && CompactionEntry.is(mark) && mark.id > this.newest
+        ? mark.data.reason
         : undefined;
+    const reader = same ? this.reader() : undefined;
+    const rows = this.applied?.rows;
+    this.applied = view;
     this.conversationId = view.conversation.id;
-    if (
-      state.partial === undefined &&
-      this.streaming !== undefined &&
-      !view.entries.slice(this.renderedIds.length).some((entry) => entry.kind === "pi.assistant")
-    )
-      rebuilt = true;
     // A notice follows the entries shown when it was posted; a rebuild, such as a view switch, moves it below the new ones.
     if (!rebuilt)
       for (const notice of this.posted.splice(0))
-        this.notices.push({ ...notice, after: this.renderedIds.at(-1) });
+        this.notices.push({ ...notice, after: this.last });
     if (rebuilt) {
       this.chat.clear();
       this.cards.length = 0;
@@ -1099,31 +1195,32 @@ export class MonchuTui {
       this.tools.clear();
       this.unfinished.clear();
       this.streamedCalls.clear();
-      this.renderedIds = [];
+      this.rendered.clear();
+      this.orphans.clear();
+      this.missing.clear();
+      this.loose = [];
+      this.last = undefined;
+      this.failedAt = undefined;
       this.ids.clear();
       this.labeled.clear();
-      this.messages = [];
       this.streaming = undefined;
       this.ui.resetTextSelection();
+      for (const row of view.rows) this.addRow(row, true);
+    } else if (rows !== view.rows) {
+      const moved = this.splice(view.rows.slice(0, end + 1));
+      for (const row of added) this.addRow(row, false);
+      if (moved) this.restore(reader);
     }
-    for (const entry of view.entries.slice(this.renderedIds.length)) {
-      this.addEntry(entry);
-      this.renderedIds.push(entry.id);
-      // A rebuild puts each notice back after its entry; notices about entries no longer shown stay out.
-      if (rebuilt)
-        for (const notice of this.notices) {
-          if (notice.after !== entry.id) continue;
-          this.chat.addChild(new Spacer(1));
-          this.chat.addChild(new Text(noticeLine(notice.text, notice.kind), 1, 0));
-        }
-    }
+    const last = view.rows.findLast((row) => row.kind === "entry" && row.entry.head === undefined);
+    if (last?.kind === "entry") this.last = last.entry.id;
+    for (const entry of view.entries) this.newest = Math.max(this.newest, entry.id);
+    this.loosePlaces = places(view.rows);
     if (rebuilt)
       for (const notice of this.posted.splice(0)) {
-        this.chat.addChild(new Spacer(1));
-        this.chat.addChild(new Text(noticeLine(notice.text, notice.kind), 1, 0));
-        this.notices.push({ ...notice, after: this.renderedIds.at(-1) });
+        this.addNotice(notice);
+        this.notices.push({ ...notice, after: this.last });
       }
-    // The summary marker heads the transcript, far above the reader; say so where they are looking.
+    // The summary's mark sits where its context starts, far above the reader; say so where they are looking.
     if (compacted !== undefined) this.notice(`context compacted · ${compacted}`);
     if (state.partial !== undefined) {
       if (!this.streaming) {
@@ -1149,7 +1246,8 @@ export class MonchuTui {
       if (output.text || output.details !== undefined)
         card.updatePartialOutput(output.text, output.details);
     }
-    if (rebuilt) this.transcript.scrollToEnd();
+    if (rebuilt && reader === undefined) this.transcript.scrollToEnd();
+    else if (rebuilt) this.restore(reader);
     // Cache everything before the first entry a run may still change: the streaming reply or an unfinished card.
     // Cards report later changes themselves, so once the run is over even a card left without a result settles.
     if (!state.busy) this.unfinished.clear();
@@ -1182,9 +1280,146 @@ export class MonchuTui {
     this.showMode();
   }
 
+  private addNotice(notice: { text: string; kind: NoticeKind }): void {
+    this.chat.addChild(new Spacer(1));
+    this.chat.addChild(new Text(noticeLine(notice.text, notice.kind), 1, 0));
+  }
+
+  /** Adds a row at the chat's end; `replay` adds the notices once posted after it too. */
+  private addRow(row: TranscriptItem, replay: boolean): void {
+    const start = this.chat.children.length;
+    if (row.kind !== "entry") {
+      const text = row.kind === "earlier" ? "⋯ earlier messages" : "⋯ missed messages";
+      const line = new Text(getSelectListTheme().description(text), 1, 0);
+      this.chat.addChild(new Spacer(1));
+      this.chat.addChild(line);
+      this.missing.set(line, row);
+      this.loose.push(...this.chat.children.slice(start));
+      return;
+    }
+    const { entry } = row;
+    const adopted = entry.kind === "pi.assistant" ? this.streaming : undefined;
+    this.addEntry(entry);
+    if (entry.head !== undefined) {
+      this.loose.push(...this.chat.children.slice(start));
+      return;
+    }
+    this.rendered.set(entry.id, adopted ?? this.chat.children[start]);
+    // Notices about entries not loaded stay out until they are.
+    if (replay)
+      for (const notice of this.notices) if (notice.after === entry.id) this.addNotice(notice);
+  }
+
+  /**
+   * Puts rows that came in among those already in the chat where they belong: loaded history, and context marks, which
+   * sit where their context starts. False when nothing did.
+   */
+  private splice(rows: readonly TranscriptItem[]): boolean {
+    if (
+      places(rows) === this.loosePlaces &&
+      rows.every(
+        (row) =>
+          row.kind !== "entry" || row.entry.head !== undefined || this.rendered.has(row.entry.id),
+      )
+    )
+      return false;
+    for (const child of this.loose) this.chat.removeChild(child);
+    this.loose = [];
+    this.missing.clear();
+    // The reply streaming now is none of these.
+    const { streaming } = this;
+    const calls = [...this.streamedCalls];
+    let run: TranscriptItem[] = [];
+    const flush = (next: Component | undefined) => {
+      if (run.length === 0) return;
+      this.streaming = undefined;
+      this.streamedCalls.clear();
+      const built = this.chat.collect(() => {
+        for (const row of run) this.addRow(row, true);
+      });
+      this.chat.insert(built, next);
+      run = [];
+    };
+    for (const row of rows) {
+      if (row.kind !== "entry" || !this.rendered.has(row.entry.id)) {
+        run.push(row);
+        continue;
+      }
+      const first = this.rendered.get(row.entry.id);
+      if (first !== undefined) flush(first);
+    }
+    flush(streaming);
+    this.streaming = streaming;
+    for (const call of calls) this.streamedCalls.add(call);
+    // A result whose call came in shows in the call's own card.
+    for (const [id, { card, entry }] of this.orphans) {
+      if (this.tools.get(id) === card) continue;
+      this.orphans.delete(id);
+      this.rendered.set(entry, undefined);
+      this.cards.splice(this.cards.indexOf(card), 1);
+      this.chat.removeChild(card);
+    }
+    this.ui.resetTextSelection();
+    return true;
+  }
+
+  /** The entry at the top of the view and how far into it the reader is; `undefined` while they follow the end. */
+  private reader(): { entry: number; offset: number } | undefined {
+    if (this.transcript.isFollowingEnd) return undefined;
+    this.chat.render(this.ui.terminal.columns);
+    const tops = this.chat.tops();
+    // A result shown without its call goes once the call loads, so it can't hold the reader's place.
+    const passing = new Set([...this.orphans.values()].map((orphan) => orphan.entry));
+    let found: { entry: number; offset: number } | undefined;
+    for (const row of this.applied?.rows ?? []) {
+      if (row.kind !== "entry" || passing.has(row.entry.id)) continue;
+      const child = this.rendered.get(row.entry.id);
+      const top = child === undefined ? undefined : tops.get(child);
+      if (top === undefined) continue;
+      const offset = this.transcript.scrollTop - top;
+      if (found !== undefined && offset < 0) break;
+      found = { entry: row.entry.id, offset };
+    }
+    return found;
+  }
+
+  /** Puts the reader back where they were once the chat's rows moved. */
+  private restore(reader: { entry: number; offset: number } | undefined): void {
+    if (reader === undefined) return;
+    const height = this.chat.render(this.ui.terminal.columns).length;
+    const child = this.rendered.get(reader.entry);
+    const top = child === undefined ? undefined : this.chat.top(child);
+    if (top !== undefined)
+      this.transcript.hold(top + reader.offset, height, () => this.ui.requestRender());
+  }
+
+  /** Loads what isn't loaded within a screen of the reader, a page at a time; each page's own layout asks again. */
+  private loadNear(): void {
+    // Pi's search is the one overlay here. It reads what is loaded, so opening it loads the context the model sees.
+    const searching = this.ui.hasOverlay();
+    if (searching && !this.searching) this.handlers.loadContext?.();
+    this.searching = searching;
+    if (this.loadingMore || this.missing.size === 0) return;
+    const { scrollTop, viewportHeight } = this.transcript;
+    if (viewportHeight === 0 || this.failedAt === scrollTop) return;
+    for (const [line, row] of this.missing) {
+      const top = this.chat.top(line);
+      if (top === undefined || top < scrollTop - viewportHeight) continue;
+      if (top > scrollTop + 2 * viewportHeight) continue;
+      const loading = this.handlers.loadMore?.(row);
+      if (loading === undefined) return;
+      this.loadingMore = true;
+      void loading.then((loaded) => {
+        this.loadingMore = false;
+        this.failedAt = loaded ? undefined : this.transcript.scrollTop;
+        this.ui.requestRender();
+      });
+      return;
+    }
+  }
+
   private addEntry(entry: EntryRecord): void {
     const shown = addressable(entry);
-    if (shown) this.messages.push(entry);
     const lengthened = shown ? this.ids.add(entry.id) : [];
     const time = shown ? stamp(sentAt(entry) ?? 0) : "";
     const label = (child: Component) => {
@@ -1247,10 +1482,15 @@ export class MonchuTui {
             },
             false,
           );
+        const orphan = this.orphans.get(part.id);
+        if (orphan !== undefined) card.updateResult(orphan.message);
       }
       this.streamedCalls.clear();
     } else if (entry.kind === "pi.tool-result" && message?.role === "toolResult") {
-      this.tool(message.toolName, message.toolCallId).updateResult(message);
+      const known = this.tools.has(message.toolCallId);
+      const card = this.tool(message.toolName, message.toolCallId);
+      card.updateResult(message);
+      if (!known) this.orphans.set(message.toolCallId, { card, message, entry: entry.id });
     } else if (entry.kind === "pi.compaction") {
       this.chat.addChild(new Spacer(1));
       this.chat.addChild(

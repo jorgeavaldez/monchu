@@ -155,6 +155,12 @@ it.each([
       exit: () => {},
     });
     const stop = state.subscribe((view) => ui.apply(view));
+    // The newest context alone: the ones before it stay above its mark.
+    const newest = async () => {
+      ui.ui.renderNow(true);
+      const lines = await screen.flushAndGetViewport();
+      return lines.slice(lines.findLastIndex((line) => line.includes("[New context]")) + 1);
+    };
     try {
       ui.start();
       for (const [index, fixture] of cases.entries()) {
@@ -198,16 +204,12 @@ it.each([
             context,
           )
         ).wait(context);
-        ui.ui.scrollToTop();
-        ui.ui.renderNow(true);
-        const collapsed = await screen.flushAndGetViewport();
+        const collapsed = await newest();
         expect(collapsed.join("\n"), fixture.name).toContain(fixture.collapsed);
         if (fixture.hidden)
           expect(collapsed.join("\n"), fixture.name).not.toContain(fixture.hidden);
         screen.sendInput("\x0f");
-        ui.ui.scrollToTop();
-        ui.ui.renderNow(true);
-        const expanded = await screen.flushAndGetViewport();
+        const expanded = await newest();
         expect(expanded.join("\n"), fixture.name).toContain(fixture.expanded);
         expect(expanded.join("\n")).not.toContain("PRIVATE DISK CONTENT");
         expect([...collapsed, ...expanded].every((line) => visibleWidth(line) <= columns)).toBe(

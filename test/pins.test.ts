@@ -498,15 +498,11 @@ describe("pinned messages", () => {
         await waitFor(() => pins.length === 1);
         expect(saved.pin.text).toBe("Answer first");
         await root.compact(undefined);
-        await waitFor(() => view.value.entries[0]?.kind === "pi.compaction");
-        expect(view.value.entries.some((entry) => entry.id === original.id)).toBe(false);
+        const marked = (kind: string) => view.value.entries.some((entry) => entry.kind === kind);
+        await waitFor(() => marked("pi.compaction"));
         expect(pins).toEqual([saved.pin]);
         await root.reset(undefined);
-        await waitFor(
-          () =>
-            !view.value.entries.some((entry) => entry.id === original.id) &&
-            !view.value.entries.some((entry) => entry.kind === "pi.compaction"),
-        );
+        await waitFor(() => marked("pi.reset"));
         expect(pins).toEqual([saved.pin]);
         // A newly attached client reads the stored snapshot, not just the old watch's cached value.
         let restored: readonly PinnedMessage[] | undefined;

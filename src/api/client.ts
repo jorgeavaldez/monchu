@@ -65,10 +65,14 @@ export interface Watched<T> {
   dispose(): void;
 }
 
-/**
- * A page of a conversation's history from before its view's active context, oldest first, without system prompts; `more`
- * says older entries remain.
- */
+/** Which entries of a conversation a page is read from: ids from and to, both included, newest first by default. */
+export type HistoryQuery = {
+  readonly minEntryId?: number;
+  readonly maxEntryId?: number;
+  readonly order?: "ascending" | "descending";
+};
+
+/** A page of a conversation's entries in the order asked, without system prompts; `more` says others remain. */
 export type HistoryPage = { entries: readonly EntryRecord[]; more: boolean };
 
 /** A model or thinking-level pick, for the root or a worker. */
@@ -127,13 +131,13 @@ export type RootStatus = "working" | "done" | "idle";
 export interface RootClient {
   /** The root's full short id. */
   readonly id: string;
-  /** Read-only committed conversation state of the front or a worker. The caller disposes it. */
-  viewState(workerName?: string): Promise<Watched<ConversationView>>;
   /**
-   * What the front or a worker said before entry `before`, a page at a time, newest pages first: the history a compaction
-   * or `/new` took out of the view's active context, for a client to show above it.
+   * Read-only committed conversation state of the front or a worker, its entries a window: the newest, however long the
+   * conversation. `history` has the rest; `Transcript` in `src/ui/` holds both together. The caller disposes it.
    */
-  history(before: number, workerName?: string): Promise<HistoryPage>;
+  viewState(workerName?: string): Promise<Watched<ConversationView>>;
+  /** One page of what the front or a worker said, compactions and `/new` included: what the view's window lacks. */
+  history(query: HistoryQuery, workerName?: string): Promise<HistoryPage>;
   /**
    * An image the front or a worker holds, as it is stored or as a thumbnail, for a client whose views leave images'
    * bytes out (`connectRemote`'s `placedImages`).

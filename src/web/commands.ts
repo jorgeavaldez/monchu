@@ -58,6 +58,7 @@ import {
   editing,
   escapeLeaves,
   type Filter,
+  loadMore,
   filter,
   notice,
   pick,
@@ -398,11 +399,17 @@ async function openKeys(): Promise<void> {
 
 /**
  * `/search`: fuzzy find a message in the feed on screen, newest first among equals; the one taken scrolls into view.
- * The feed's text is read once when it opens, then each keystroke only scores it.
+ * The feed's text is read when it opens and once its context is loaded; each keystroke only scores it.
  */
 async function openSearch(text: string): Promise<void> {
-  const rows = feedRows();
-  if (rows.length === 0) return notice("nothing to search in this feed", "warning");
+  const name = shown.value;
+  const rows = signal(feedRows());
+  // It searches the context the model sees at least, which loads while the person types.
+  const loaded = loadMore(name, "context").then(() => {
+    if (shown.value === name) rows.value = feedRows();
+  });
+  if (rows.value.length === 0) await loaded;
+  if (rows.value.length === 0) return notice("nothing to search in this feed", "warning");
   let listed: readonly string[] = [];
   let typed = text;
   const picked = await pick("Search this feed", [], undefined, text, {
@@ -414,7 +421,7 @@ async function openSearch(text: string): Promise<void> {
       const found =
         query.trim() === ""
           ? []
-          : search(rows, query).map(({ item, at, end }) => ({
+          : search(rows.value, query).map(({ item, at, end }) => ({
               id: item.code,
               label: snippet(item.text, at, end),
               detail: `${item.who} · ${clock(item.at)}`,

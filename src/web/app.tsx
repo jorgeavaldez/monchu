@@ -304,7 +304,7 @@ function Queue() {
 }
 
 export function App() {
-  const state = view(shown.value)?.value;
+  const transcript = whole(shown.value)?.value;
   // The front's lenses, while its stream is shown: with anything in it or pinned.
   const lenses =
     shown.value === undefined &&
@@ -318,13 +318,13 @@ export function App() {
         <ClientPanel />
       ) : panel.value === "secrets" ? (
         <SecretsPanel />
-      ) : state === undefined ? (
+      ) : transcript === undefined ? (
         <main class="transcript">connecting…{linkError.value ? ` ${linkError.value}` : ""}</main>
       ) : (
         <>
           <Transcript
-            key={state.conversation.id}
-            view={whole(shown.value)?.value ?? state}
+            key={transcript.conversation.id}
+            view={transcript}
             front={shown.value === undefined}
           />
         </>

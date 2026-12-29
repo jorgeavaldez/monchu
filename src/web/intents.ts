@@ -807,7 +807,7 @@ async function runInput(
       return at.notice("new context · root");
     case "/reply":
       page.following.value++;
-      await at.root.reply(input.id, input.text, requestId, when, attachments);
+      await at.root.reply(at.codeOf(input.id, undefined), input.text, requestId, when, attachments);
       at.notice(`replied · ${input.id}`);
       return true;
     case "/compact":
@@ -830,7 +830,7 @@ async function runInput(
     case "/goals":
       return toggleGoals(true);
     case "/pin": {
-      const { pin, existed } = await at.root.pinMessage(input.id, name);
+      const { pin, existed } = await at.root.pinMessage(at.codeOf(input.id, name), name);
       return at.notice(`${existed ? "already pinned" : "pinned"} · ${pin.code} · ${pin.headline}`);
     }
     case "/pins":
