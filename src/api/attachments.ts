@@ -65,7 +65,7 @@ export function mimeTypeOf(name: string): string {
 export const isImageName = (name: string): boolean =>
   /^image\/(png|jpeg|gif|webp|bmp)$/.test(mimeTypeOf(name));
 
-/** An image's format by its first bytes, for those Photon decodes: a name's extension may lie. */
+/** An image's format by its first bytes, for those Pi decodes: a name's extension may lie. */
 export function imageMimeType(bytes: Uint8Array): string | undefined {
   const ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
   if (bytes[0] === 0x89 && ascii(1, 4) === "PNG") return "image/png";

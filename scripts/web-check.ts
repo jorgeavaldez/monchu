@@ -24,6 +24,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Server as MonchuServer } from "../src/api/contract.ts";
 import { attachSocket, socketPath } from "../src/server/socket.ts";
+import { encodePng } from "./png.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SESSION = `monchu-web-check-${process.pid}`;
@@ -980,8 +981,7 @@ async function bundle(): Promise<void> {
 }
 
 /** A PNG of `width` by `height` with a gradient, for the attach journey. */
-async function gradientPng(width: number, height: number): Promise<Uint8Array> {
-  const { PhotonImage } = await import("@silvia-odwyer/photon-node");
+function gradientPng(width: number, height: number): Uint8Array {
   const pixels = new Uint8Array(width * height * 4).map((_, index) => {
     const pixel = Math.floor(index / 4);
     const channel = index % 4;
@@ -992,26 +992,15 @@ async function gradientPng(width: number, height: number): Promise<Uint8Array> {
         ? Math.floor(pixel / width) % 256
         : 160;
   });
-  const image = new PhotonImage(pixels, width, height);
-  try {
-    return image.get_bytes();
-  } finally {
-    image.free();
-  }
+  return encodePng(pixels, width, height);
 }
 
 /** A PNG of `width` by `height` of random pixels, which barely compresses: an upload that takes a while. */
-async function noisePng(width: number, height: number): Promise<Uint8Array> {
-  const { PhotonImage } = await import("@silvia-odwyer/photon-node");
+function noisePng(width: number, height: number): Uint8Array {
   const pixels = randomBytes(width * height * 4).map((value, index) =>
     index % 4 === 3 ? 255 : value,
   );
-  const image = new PhotonImage(pixels, width, height);
-  try {
-    return image.get_bytes();
-  } finally {
-    image.free();
-  }
+  return encodePng(pixels, width, height);
 }
 
 /**
@@ -1428,7 +1417,7 @@ async function journeys(
     "attach: a picked image uploads, previews in the tray, and goes with the message",
     async () => {
       const file = join(home, "attach-check.png");
-      await writeFile(file, await gradientPng(240, 140));
+      await writeFile(file, gradientPng(240, 140));
       await browser("upload", "input[type=file]", file);
       await browser(
         "wait",
@@ -1462,7 +1451,7 @@ async function journeys(
     "attach: sent while it uploads, it waits as a row over the editor; one that fails comes back with its file",
     async () => {
       const file = join(home, "attach-noise.png");
-      await writeFile(file, await noisePng(1200, 1200));
+      await writeFile(file, noisePng(1200, 1200));
       // Every sending row the page draws, as it first drew it.
       await page(`(() => {
         window.sendingRows = [];
@@ -1760,7 +1749,7 @@ async function journeys(
       );
       // An image a tool returns, a screenshot say, shows under its folded row.
       const image = join(home, "tool-check.png");
-      await writeFile(image, await gradientPng(240, 140));
+      await writeFile(image, gradientPng(240, 140));
       await browser("fill", "textarea", `read ${image}`);
       await browser("press", "Enter");
       await browser(

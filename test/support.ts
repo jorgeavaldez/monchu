@@ -56,11 +56,12 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { encodePng } from "../scripts/png.ts";
 import { parseSync, Visitor, type Node } from "oxc-parser";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -388,16 +389,10 @@ export function sectionTexts(messages: readonly Message[], name?: string): strin
 
 /** A PNG of `width` by `height` noise at `path`, so it doesn't compress away. */
 export async function writePng(path: string, width: number, height: number): Promise<void> {
-  const { PhotonImage } = await import("@silvia-odwyer/photon-node");
-  const pixels = new Uint8Array(width * height * 4).map((_, index) =>
-    index % 4 === 3 ? 255 : (index * 7919) % 251,
+  const pixels = randomBytes(width * height * 4).map((value, index) =>
+    index % 4 === 3 ? 255 : value,
   );
-  const image = new PhotonImage(pixels, width, height);
-  try {
-    await writeFile(path, image.get_bytes());
-  } finally {
-    image.free();
-  }
+  await writeFile(path, encodePng(pixels, width, height));
 }
 
 /** One response factory reused for every request. */

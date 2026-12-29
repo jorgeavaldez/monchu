@@ -23,7 +23,7 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
 import type { Attachment } from "../api/attachments.ts";
 import type {
   HistoryPage,
@@ -409,14 +409,9 @@ export class Front implements RootClient {
     const ref = (await front.agent(context)).model;
     const model =
       ref === undefined ? undefined : this.host.models.getModel(ref.provider, ref.modelId);
-    const resize = model?.inputLimits?.images?.resize;
     return {
       processor: images,
-      limits: {
-        maxWidth: resize?.maxWidth ?? DEFAULT_IMAGE_LIMITS.maxWidth,
-        maxHeight: resize?.maxHeight ?? DEFAULT_IMAGE_LIMITS.maxHeight,
-        maxBytes: resize?.maxBytes ?? DEFAULT_IMAGE_LIMITS.maxBytes,
-      },
+      limits: imageLimits(model),
       budget: IMAGE_BUDGET_BYTES,
       held: async () => imageBytes((await front.context(context)).messages),
     };
