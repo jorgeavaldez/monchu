@@ -274,6 +274,9 @@ describe("Monchu models", () => {
       expect(models.getProvider(entry.id)?.auth).toHaveProperty(
         entry.auth === "api_key" ? "apiKey" : "oauth",
       );
+    // And no provider is left without one.
+    for (const { id } of models.getProviders())
+      expect(LOGIN_PROVIDERS.map((entry) => entry.id)).toContain(id);
     const config = await loadConfig(value.directory);
     const go = models.getModels("opencode-go")[0];
     const router = models.getModels("openrouter")[0];
