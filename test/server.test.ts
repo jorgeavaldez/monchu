@@ -30,7 +30,7 @@ import {
 
 afterEach(cleanup);
 
-async function openServer(opened: (backend: Monchu) => void = () => {}) {
+async function openServer(opened: (backend: Monchu) => Promise<void> = async () => {}) {
   const value = await setup();
   const home = join(value.directory, "home");
   await mkdir(home);
@@ -42,14 +42,15 @@ async function openServer(opened: (backend: Monchu) => void = () => {}) {
   route(value.faux, (request) => fauxAssistantMessage(`echo: ${textOf(request.messages.at(-1))}`));
   const core = memoryCore(async () => {
     const backend = await Monchu.open(home, value.faux.provider);
-    opened(backend);
+    await opened(backend);
     return backend;
   });
+  const log = new Log(home);
   let stops = 0;
   let url: string | null = null;
   const server = await openServerHost(core, {
     mode: "background",
-    log: new Log(home),
+    log,
     stop: () => stops++,
     update: () => {},
     web: {
@@ -74,6 +75,8 @@ async function openServer(opened: (backend: Monchu) => void = () => {}) {
       server.retire();
       await core.stop();
       await server.close();
+      // Windows can't remove a home whose log is still being written.
+      await log.flushed();
     },
   };
 }
@@ -235,9 +238,9 @@ describe("server that starts its core itself", () => {
 describe("server with a core that can't start", () => {
   it("says why, and starts it again only after a growing wait, however often clients ask", async () => {
     let opens = 0;
-    const { attach, close } = await openServer((backend) => {
+    const { attach, close } = await openServer(async (backend) => {
       opens++;
-      void backend.close();
+      await backend.close();
       throw new Error("store unreadable");
     });
     const person = { kind: "client" as const, connection: "a", person: true };
