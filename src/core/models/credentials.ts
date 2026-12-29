@@ -84,6 +84,8 @@ function parseCredentials(raw: string): Map<string, Credential> {
 /** One locked read-modify-write path, including OAuth refresh. No cached credentials or ambient Pi files. */
 export class FileCredentials implements CredentialStore {
   private readonly path: string;
+  /** Settles once every operation asked of this store so far has. */
+  private last: Promise<void> = Promise.resolve();
 
   constructor(path: string) {
     this.path = path;
@@ -165,14 +167,41 @@ export class FileCredentials implements CredentialStore {
     }
   }
 
+  /**
+   * The lock file keeps other processes out; this store's own operations line up instead of competing for it, as each
+   * loser would sleep longer than the read it waits for. A listing asks once per provider, all at the same time.
+   */
   private async withLock<T>(
     fn: (data: Map<string, Credential>, checkLock: () => void) => Promise<T>,
     options?: AuthOperationOptions,
   ): Promise<T> {
     const signal = options?.signal;
     signal?.throwIfAborted();
-    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+    // Counted from here, so a file another process holds fails every waiting operation at once, not one after another.
     const deadline = Date.now() + 30_000;
+    const before = this.last;
+    const { promise: done, resolve: finish } = Promise.withResolvers<void>();
+    this.last = before.then(() => done);
+    const { promise: aborted, reject: abort } = Promise.withResolvers<never>();
+    const onAbort = () => abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([before, aborted]);
+      return await this.withFileLock(fn, deadline, options);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      finish();
+    }
+  }
+
+  private async withFileLock<T>(
+    fn: (data: Map<string, Credential>, checkLock: () => void) => Promise<T>,
+    deadline: number,
+    options?: AuthOperationOptions,
+  ): Promise<T> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     let retry = 0;
     let compromised: Error | undefined;
     const checkLock = () => {
