@@ -23,11 +23,16 @@ export const OUTDATED_CORE = "Monchu's core speaks another protocol than this cl
  * seconds of trying, or two minutes for an update (time the system slept through doesn't count), then says so through
  * the client's notices; `wake` makes its next try now. `onReconnect` hears each time the core answers again (a
  * redial, or a restarted core), with how long it was out of reach; `onError` hears a core that can't be used, such as
- * another protocol's.
+ * another protocol's. `placedImages` leaves images' bytes out of views and history, for a client that fetches the ones it
+ * shows with `RootClient.image`.
  */
 export async function connectRemote(
   dial: () => Promise<Link | undefined>,
-  options: { onError: (error: Error) => void; onReconnect?: (ms: number) => void },
+  options: {
+    onError: (error: Error) => void;
+    onReconnect?: (ms: number) => void;
+    placedImages?: boolean;
+  },
 ): Promise<{ client: RemoteClient; close: () => Promise<void>; wake: () => void } | undefined> {
   let link = await dial();
   if (link === undefined) return undefined;
@@ -96,7 +101,11 @@ export async function connectRemote(
   };
   const closed = use(link);
   // A core updated to newer contracts refuses this client's references until its code is new too.
-  const opening = RemoteClient.open(host, () => options.onError(new Error(OUTDATED_CORE)));
+  const opening = RemoteClient.open(
+    host,
+    () => options.onError(new Error(OUTDATED_CORE)),
+    options.placedImages === true,
+  );
   // Whichever loses the race below must not reject unheard.
   opening.catch(() => {});
   try {

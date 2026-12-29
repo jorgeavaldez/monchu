@@ -49,15 +49,28 @@
   margin-top: var(--s0);
   white-space: normal;
 }
-.attached img {
-  max-height: 12em;
+.thumbnail {
   max-width: 100%;
-  border: 1px solid var(--line);
+  padding: 0;
   cursor: zoom-in;
 }
-.attached img.open {
-  max-height: none;
+/* The box of an image on its way, as high as most are once here. */
+.thumbnail:not(:has(img)) {
+  min-width: 12em;
+  min-height: 12em;
+  background: var(--card);
+  color: var(--muted);
+}
+.thumbnail img {
+  display: block;
+  max-height: 12em;
+  max-width: 100%;
+}
+.thumbnail.open {
   cursor: zoom-out;
+}
+.thumbnail.open img {
+  max-height: none;
 }
 .attached-file {
   padding: 0 var(--s0);

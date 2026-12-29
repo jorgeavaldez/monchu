@@ -5,6 +5,16 @@
  */
 import type { ImageContent, UserMessage } from "@earendil-works/pi-ai";
 
+/** Where an image of a stored message is: its entry, and its index among that entry's images. */
+export type ImagePlace = { entry: number; index: number };
+
+/** An image in a view without its bytes: `data` is empty, and `place` is what `RootClient.image` takes. */
+export type PlacedImage = ImageContent & { place: ImagePlace };
+
+/** Where an image's bytes are, when the view left them out. */
+export const placeOf = (image: ImageContent | PlacedImage): ImagePlace | undefined =>
+  "place" in image ? image.place : undefined;
+
 /** A stored attachment: `id` is `<upload>/<name>` under the home's `attachments/`. */
 export type Attachment = { id: string; name: string; size: number };
 

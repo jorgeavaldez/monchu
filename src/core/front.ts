@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import {
   cleanupSessionResources,
   getSupportedThinkingLevels,
+  type ImageContent,
   type Models,
 } from "@earendil-works/pi-ai";
 import {
@@ -24,7 +25,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
-import type { Attachment } from "../api/attachments.ts";
+import type { Attachment, ImagePlace } from "../api/attachments.ts";
 import type {
   HistoryPage,
   ModelChoice,
@@ -64,6 +65,7 @@ import { FRONT_INSTRUCTIONS } from "./identity.ts";
 import { findItem, InboxItemsDoc, type InboxItem } from "./inbox.ts";
 import { ClientNoticesDoc, setStatus } from "./plugin-shapes.ts";
 import type { Extensions } from "./reload.ts";
+import { placeImages, storedImage } from "./image-places.ts";
 import { IMAGE_BUDGET_BYTES, imageBytes, images } from "./tools/images.ts";
 import { preloadTools } from "./tools/tool-search.ts";
 import { resolveDirectory } from "./workdir.ts";
@@ -276,7 +278,7 @@ export class Front implements RootClient {
     };
   }
 
-  async history(before: number, workerName?: string): Promise<HistoryPage> {
+  async history(before: number, workerName?: string, placedImages = false): Promise<HistoryPage> {
     const conversation = await this.target(workerName);
     const newest = before - 1;
     if (!isEntryId(newest)) return { entries: [], more: false };
@@ -290,9 +292,10 @@ export class Front implements RootClient {
         cursor,
         context,
       );
-      for (const [index, entry] of page.items.entries()) {
+      for (const [index, stored] of page.items.entries()) {
         // The system prompt each context starts with shows nowhere, and is most of a long history's bytes.
-        if (entry.kind === "pi.system") continue;
+        if (stored.kind === "pi.system") continue;
+        const entry = placedImages ? placeImages(stored) : stored;
         const size = JSON.stringify(entry).length;
         if (entries.length > 0 && bytes + size > HISTORY_BYTES)
           return { entries: entries.toReversed(), more: true };
@@ -307,6 +310,19 @@ export class Front implements RootClient {
       if (page.next === undefined) return { entries: entries.toReversed(), more: false };
       cursor = page.next;
     }
+  }
+
+  async image(place: ImagePlace, thumbnail: boolean, workerName?: string): Promise<ImageContent> {
+    const { entry: id, index } = place;
+    if (!isEntryId(id)) throw new Error("No such image");
+    const conversation = await this.target(workerName);
+    const found = await conversation.entries(
+      { minEntryId: id, maxEntryId: id },
+      1,
+      undefined,
+      context,
+    );
+    return storedImage(found.items[0], index, thumbnail);
   }
 
   /** The same view as an exact-frame watch with its delta ops, for remote clients; marks the root seen while it runs. */

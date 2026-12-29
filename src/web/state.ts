@@ -5,7 +5,8 @@
  */
 import { computed, effect, signal, type ReadonlySignal, type Signal } from "@preact/signals";
 import type { ConversationView } from "@earendil-works/pi-durable";
-import type { Attachment } from "../api/attachments.ts";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import type { Attachment, ImagePlace } from "../api/attachments.ts";
 import type {
   Client,
   Draft,
@@ -352,6 +353,13 @@ export function showing(): Showing {
 /** The shown root's client, for a component's one call (read it as the call starts, never after an await). */
 function root(): RootClient {
   return showing().root;
+}
+
+/** Fetches an image of the conversation on screen now, whichever one is by the time it is asked. */
+export function fetchImage(place: ImagePlace): (thumbnail: boolean) => Promise<ImageContent> {
+  const at = showing();
+  const worker = at.shown.peek();
+  return (thumbnail) => at.root.image(place, thumbnail, worker);
 }
 
 /** A notice about the shown root, or with `home` one every root shows. */

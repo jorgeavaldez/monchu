@@ -9,9 +9,10 @@ import type {
   AuthType,
   Model,
   ModelThinkingLevel,
+  ImageContent,
 } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, ModelRef } from "@earendil-works/pi-durable";
-import type { Attachment } from "./attachments.ts";
+import type { Attachment, ImagePlace } from "./attachments.ts";
 import type { Goal } from "../core/agents/goals.ts";
 import type { listWorkersWithActivity } from "../core/agents/workers.ts";
 import type { ModelRole, Settings } from "../core/config.ts";
@@ -133,6 +134,11 @@ export interface RootClient {
    * or `/new` took out of the view's active context, for a client to show above it.
    */
   history(before: number, workerName?: string): Promise<HistoryPage>;
+  /**
+   * An image the front or a worker holds, as it is stored or as a thumbnail, for a client whose views leave images'
+   * bytes out (`connectRemote`'s `placedImages`).
+   */
+  image(place: ImagePlace, thumbnail: boolean, workerName?: string): Promise<ImageContent>;
   /** Stores a file the user attaches, for a later `submit` or `messageWorker` to carry. */
   attach(name: string, data: Uint8Array): Promise<Attachment>;
   /**

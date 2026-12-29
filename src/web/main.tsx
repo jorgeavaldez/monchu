@@ -104,6 +104,8 @@ function resumed(): void {
 let page: { client: RemoteClient; version: string; wake: () => void } | undefined;
 
 const options = {
+  // The transcript asks for the images it shows (`attachments.tsx`): they are most of a long one's bytes.
+  placedImages: true,
   // A core that came back on another protocol or newer contracts, or from an update, serves a newer page: load it.
   onError: (error: Error) => {
     if (error.message === OUTDATED_CORE) location.reload();

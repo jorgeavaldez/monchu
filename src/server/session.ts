@@ -16,7 +16,7 @@ import { diffRevisions } from "@earendil-works/chord/delta";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { AuthPrompt } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
-import type { ConversationView } from "@earendil-works/pi-durable";
+import type { ConversationView, Observation, Observer } from "@earendil-works/pi-durable";
 import type { ClientNotice, InboxItem, RootSummary } from "../api/client.ts";
 import { Type, type TUnsafe } from "typebox";
 import { Check } from "typebox/value";
@@ -32,6 +32,7 @@ import {
   type Reports,
 } from "../api/contract.ts";
 import type { Monchu } from "../core/backend.ts";
+import { placeViewImages } from "../core/image-places.ts";
 import type { JobsState } from "../core/job-records.ts";
 import type { SecretsState } from "../core/secrets/requests.ts";
 import type { DraftsState } from "../core/drafts.ts";
@@ -115,6 +116,50 @@ function latestOf<T>(self: Self<Principal>, latest: () => Latest<T>): Watchable<
     started = true;
     return { value: first, detach: () => stop() };
   });
+}
+
+/** A value of the core's as the JSON it is: the same object, so a diff skips what did not change. */
+function wire(value: ConversationView | undefined): JsonValue {
+  const known: unknown = value ?? null;
+  if (!Check(any<JsonValue>(), known)) throw new Error("Not a JSON value");
+  return known;
+}
+
+type ObserveView = (
+  observer: Observer<ConversationView>,
+  context: Context,
+) => Promise<Observation<ConversationView>>;
+
+/**
+ * `observe`, its views' images as their places. A change that leaves the entries alone, as a streaming reply does, goes
+ * on as it came; one to the entries goes as the changes between the views without images, whose unchanged entries are
+ * the same objects.
+ */
+function withPlacedImages(observe: ObserveView): ObserveView {
+  return async (observer, context) => {
+    let last: ConversationView | undefined;
+    const observation = await observe(
+      {
+        advance: (call, at) => {
+          if (call.kind === "failed") return observer.advance(call, at);
+          const value = placeViewImages(call.value);
+          const whole = last === undefined || call.ops.some(([kind]) => kind === "r");
+          const entries = call.ops.some(([, path]) => Array.isArray(path) && path[0] === "entries");
+          const ops = whole
+            ? [["r", wire(value)] as const]
+            : entries
+              ? diffRevisions(wire(last), wire(value))
+              : call.ops;
+          last = value;
+          observer.advance({ ...call, value, ops }, at);
+        },
+        end: (end) => observer.end(end),
+      },
+      context,
+    );
+    last ??= placeViewImages(observation.value);
+    return { value: last, detach: () => observation.detach() };
+  };
 }
 
 /** A method's answer when it has none to give. */
@@ -525,7 +570,9 @@ export const sessionFacet = (monchu: Monchu): Facet<Principal> =>
         goals: async () => [...(await front().goals())],
         seeGoal: ({ id, updatedAt }) => done(front().seeGoal(id, updatedAt)),
         statusLines: () => front().statusLines(),
-        history: ({ before, worker }) => front().history(before, worker),
+        history: ({ before, worker, placedImages }) =>
+          front().history(before, worker, placedImages),
+        image: ({ place, thumbnail, worker }) => front().image(place, thumbnail, worker),
         pinMessage: ({ id, worker }) => front().pinMessage(id, worker),
         command: ({ name, text, worker }) =>
           front().command(name, text, worker, isPerson(principal) ? "person" : "service"),
@@ -536,9 +583,11 @@ export const sessionFacet = (monchu: Monchu): Facet<Principal> =>
     });
 
     // The window of the conversation's active context, as Durable commits it; clients show it with `activeView`.
-    api.serve(Conversation, ({ root, worker }, _principal, self) => {
-      const view = self.follow<ConversationView>((observer, context: Context) =>
-        monchu.root(root).observeView(worker === "" ? undefined : worker, observer, context),
+    api.serve(Conversation, ({ root, worker, placedImages }, _principal, self) => {
+      const observe = (observer: Observer<ConversationView>, context: Context) =>
+        monchu.root(root).observeView(worker === "" ? undefined : worker, observer, context);
+      const view = self.follow<ConversationView>(
+        placedImages ? withPlacedImages(observe) : observe,
       );
       return { view };
     });

@@ -1438,9 +1438,10 @@ async function journeys(
         (await page(`document.querySelector(".attach-tray") === null`)) === true,
         "the tray kept the sent file",
       );
-      check(
-        (await page(`document.querySelector(".user .attached img")?.naturalWidth > 0`)) === true,
-        "the sent image isn't shown in the transcript",
+      await browser(
+        "wait",
+        "--fn",
+        `document.querySelector(".user .attached img")?.naturalWidth > 0`,
       );
       await capture("attach", home, origin);
       return "picked, uploaded, previewed, sent, and shown under the message";
@@ -1711,7 +1712,7 @@ async function journeys(
   });
 
   await journey(
-    "tool: a call folds to one line at the text's rhythm, a tap opens it, a returned image shows",
+    "tool: a call folds to one line at the text's rhythm, a tap opens it, a returned image shows and opens whole",
     async () => {
       await browser("fill", "textarea", "read");
       await browser("press", "Enter");
@@ -1749,20 +1750,34 @@ async function journeys(
       );
       // An image a tool returns, a screenshot say, shows under its folded row.
       const image = join(home, "tool-check.png");
-      await writeFile(image, gradientPng(240, 140));
+      await writeFile(image, noisePng(900, 500));
       await browser("fill", "textarea", `read ${image}`);
       await browser("press", "Enter");
-      await browser(
-        "wait",
-        "--fn",
-        `[...document.querySelectorAll(".transcript .tool .attached img")].some((img) => img.complete && img.naturalWidth === 240)`,
-      );
+      const shown = `document.querySelector(".transcript .tool .attached img")`;
+      await browser("wait", "--fn", `${shown}?.naturalWidth > 0`);
+      const thumbnail = Number(await page(`${shown}.src.length`));
+      check(thumbnail < 140_000, `the thumbnail is ${thumbnail} characters`);
       check(
         (await page(`!document.querySelector(".transcript .tool:has(.attached) pre")`)) === true,
         "the image's call isn't folded",
       );
       await capture("tool-image", home, origin);
-      return "folded to one line, aligned with the messages, opened and folded by tap and by expand all; a returned image shows under its row";
+      const small = Number(await page(`${shown}.getBoundingClientRect().height`));
+      await page(`${shown}.click()`);
+      await browser(
+        "wait",
+        "--fn",
+        `${shown}.src.length > 1_000_000 && ${shown}.naturalWidth === 900`,
+      );
+      const large = Number(await page(`${shown}.getBoundingClientRect().height`));
+      check(large > small, `opened it is ${large} px high, not more than ${small} px`);
+      await capture("tool-image-open", home, origin);
+      await page(`${shown}.click()`);
+      check(
+        Number(await page(`${shown}.getBoundingClientRect().height`)) === small,
+        "a second tap doesn't close the image",
+      );
+      return "folded to one line, aligned with the messages, opened and folded by tap and by expand all; a returned image shows as a thumbnail under its row, whole on a tap";
     },
   );
 

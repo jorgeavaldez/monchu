@@ -1,9 +1,12 @@
 import { createProvider, fauxAssistantMessage, type Message } from "@earendil-works/pi-ai";
+import type { ConversationView } from "@earendil-works/pi-durable";
+import { getImageDimensions } from "@earendil-works/pi-tui";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { messageParts, UPLOAD_CHUNK_BYTES } from "../src/api/attachments.ts";
+import { messageParts, placeOf, UPLOAD_CHUNK_BYTES } from "../src/api/attachments.ts";
+import { connectRemote } from "../src/api/connect.ts";
 import { attachedInput, storeAttachment } from "../src/core/attachments.ts";
 import { shortId } from "../src/api/ids.ts";
 import { Monchu } from "../src/core/backend.ts";
@@ -19,6 +22,7 @@ import {
   context,
   fauxRole,
   front,
+  memoryDial,
   open,
   prepareHome,
   route,
@@ -113,6 +117,88 @@ describe("attachments", () => {
     } finally {
       await attached?.close();
       await server.close();
+      await host.close(context);
+      await backend.close();
+    }
+  }, 60_000);
+
+  it("gives a client that asks for it views and history without images' bytes, and each image as a thumbnail or whole", async () => {
+    const value = await setup();
+    const home = join(value.directory, "home");
+    await mkdir(home);
+    await writeFile(
+      join(home, "config.json"),
+      JSON.stringify({ front: fauxRole, worker: fauxRole, plugins: { classifier: null } }),
+    );
+    prepareHome(home);
+    route(value.faux, () => fauxAssistantMessage("seen"));
+    const backend = await Monchu.open(home, value.faux.provider);
+    const host = await openCoreHost(backend);
+    const attach = async (name: string, placedImages: boolean) => {
+      const { dial } = memoryDial(host, { kind: "client", connection: name, person: true });
+      const attached = await connectRemote(dial, { onError: () => {}, placedImages });
+      if (attached === undefined) throw new Error("Nothing answered");
+      return attached;
+    };
+    const page = await attach("page", true);
+    const terminal = await attach("terminal", false);
+    const sentImages = (entries: ConversationView["entries"]) =>
+      entries.flatMap((entry) =>
+        (entry.model ?? []).flatMap((message) =>
+          message.role === "user" ? messageParts(message.content).images : [],
+        ),
+      );
+    try {
+      const root = await front(page.client);
+      const whole = await front(terminal.client);
+      const following = await root.viewState();
+      const terminalView = await whole.viewState();
+      const png = join(value.directory, "wide.png");
+      await writePng(png, 1800, 900);
+      const file = await root.attach("wide.png", new Uint8Array(await readFile(png)));
+      await root.submit("look", "placed:1", "followUp", [file]);
+      const answered = (view: ConversationView) =>
+        view.entries.some((entry) => entry.kind === "pi.assistant") && !presentation(view).busy;
+      await waitFor(() => answered(following.value) && answered(terminalView.value));
+
+      // The view that followed the message and one opened after it are the same, and neither holds the bytes.
+      const opened = await root.viewState();
+      expect(following.value).toEqual(opened.value);
+      const [stored] = sentImages(terminalView.value.entries);
+      const [light, ...others] = sentImages(following.value.entries);
+      if (stored === undefined || light === undefined) throw new Error("No image was sent");
+      expect(others).toEqual([]);
+      expect(stored.data.length).toBeGreaterThan(100_000);
+      const place = placeOf(light);
+      expect(light).toEqual({ type: "image", mimeType: stored.mimeType, data: "", place });
+      if (place === undefined) throw new Error("The image says no place");
+
+      expect(await root.image(place, false)).toEqual(stored);
+      const thumbnail = await root.image(place, true);
+      expect(thumbnail.data.length).toBeLessThanOrEqual(100_000);
+      const size = getImageDimensions(thumbnail.data, thumbnail.mimeType);
+      expect((size?.widthPx ?? 0) / (size?.heightPx ?? 1)).toBeCloseTo(2, 1);
+
+      // Another root can't reach into this one, and a place that holds no image is refused.
+      const other = page.client.root(await page.client.createRoot("placed:other"));
+      await expect(other.image(place, false)).rejects.toThrow("No such image");
+      await expect(root.image({ ...place, index: 1 }, false)).rejects.toThrow("No such image");
+
+      // History says it the same way.
+      await root.reset(undefined);
+      await waitFor(() => sentImages(following.value.entries).length === 0);
+      const [marker] = following.value.entries;
+      const earlier = await root.history(marker?.id ?? 0);
+      expect(sentImages(earlier.entries)).toEqual([light]);
+      // With its bytes, this image fills a page of its own.
+      const last = await whole.history(marker?.id ?? 0);
+      expect(last.more).toBe(true);
+      const before = await whole.history(last.entries[0]?.id ?? 0);
+      expect(sentImages(before.entries)).toEqual([stored]);
+      for (const view of [following, opened, terminalView]) view.dispose();
+    } finally {
+      await page.close();
+      await terminal.close();
       await host.close(context);
       await backend.close();
     }

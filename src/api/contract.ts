@@ -6,7 +6,7 @@
  * fingerprint, so a client on another one fails `contract_mismatch` and reloads, unless the core keeps serving it through
  * `accepts`.
  */
-import type { Api, AuthEvent, Model } from "@earendil-works/pi-ai";
+import type { Api, AuthEvent, ImageContent, Model } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import {
   arr,
@@ -167,6 +167,8 @@ const logQuery = obj({
 const logAttributes = map(union([str(), num(), bool(), nul()]));
 /** A worker of the root, or its front when left out. */
 const worker = opt(text);
+/** Whether a view's images come as their places (`PlacedImage`), for the client to ask for with `Root.image`. */
+const placedImages = bool();
 
 const sessionState = {
   hello: trusted<Hello>(),
@@ -278,7 +280,7 @@ export const Session = remote("monchu.session", {
 
 /** One root's front and crew; methods with a `worker` act on that worker of the root. */
 export const Root = remote("monchu.root", {
-  version: 4,
+  version: 5,
   params: { root: id },
   hostAddress: () => CoreHost(),
   state: { notices: trusted<ClientNotice[]>(), inbox: trusted<InboxItem[]>() },
@@ -311,7 +313,11 @@ export const Root = remote("monchu.root", {
     goals: method(undefined, trusted<(Goal & { changed: boolean })[]>()),
     seeGoal: method(obj({ id: text, updatedAt: num() })),
     statusLines: method(undefined, trusted<string[]>()),
-    history: method(obj({ before: count, worker }), trusted<HistoryPage>()),
+    history: method(obj({ before: count, worker, placedImages }), trusted<HistoryPage>()),
+    image: method(
+      obj({ place: obj({ entry: count, index: count }), thumbnail: bool(), worker }),
+      trusted<ImageContent>(),
+    ),
     pinMessage: method(
       obj({ id: text, worker }),
       trusted<{ pin: PinnedMessage; existed: boolean }>(),
@@ -346,10 +352,13 @@ export const Server = remote("monchu.server", {
   },
 });
 
-/** The committed view of a root's front, or of one of its workers: `worker` names it, empty for the front. */
+/**
+ * The committed view of a root's front, or of one of its workers: `worker` names it, empty for the front. With
+ * `placedImages`, its entries' images come without their bytes.
+ */
 export const Conversation = remote("monchu.conversation", {
-  version: 2,
-  params: { root: id, worker: str() },
+  version: 3,
+  params: { root: id, worker: str(), placedImages },
   hostAddress: () => CoreHost(),
   state: { view: trusted<ConversationView>() },
 });

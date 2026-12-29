@@ -23,6 +23,7 @@ import {
   toBase64,
   UPLOAD_CHUNK_BYTES,
   type Attachment,
+  type ImagePlace,
 } from "./attachments.ts";
 import { randomId } from "./ids.ts";
 import type { Client, JobControl, LoginEntry, RootClient, RootSummary, Watched } from "./client.ts";
@@ -84,6 +85,7 @@ class RemoteRoot implements RootClient {
     const lasting = await this.client.hold(Conversation, {
       root: this.id,
       worker: workerName ?? "",
+      placedImages: this.client.placedImages,
     });
     // The core sends the window that holds the active context; clients show the active context.
     return mapped(
@@ -236,8 +238,18 @@ class RemoteRoot implements RootClient {
       (await this.client.rootRef(this.id)).history(
         {
           before,
+          placedImages: this.client.placedImages,
           ...(workerName === undefined ? {} : { worker: workerName }),
         },
+        context,
+      ),
+    );
+  }
+  /** A read too. */
+  async image(place: ImagePlace, thumbnail: boolean, workerName?: string) {
+    return this.client.outlast(async () =>
+      (await this.client.rootRef(this.id)).image(
+        { place, thumbnail, ...(workerName === undefined ? {} : { worker: workerName }) },
         context,
       ),
     );
@@ -285,6 +297,8 @@ export class RemoteClient implements Client {
   readonly restartsProcess = false;
   /** The client host whose upstream is the core. */
   readonly host: Host<Principal>;
+  /** Whether views and history leave images' bytes out, for `RootClient.image` to fetch. */
+  readonly placedImages: boolean;
   private readonly localReports = new Set<(message: string) => void>();
   private readonly reconnects = new Set<(ms: number) => void>();
   private readonly connections = new Set<(state: Connection) => void>();
@@ -306,8 +320,10 @@ export class RemoteClient implements Client {
     host: Host<Principal>,
     session: Lasting<typeof Session>,
     outdated: () => void,
+    placedImages: boolean,
   ) {
     this.host = host;
+    this.placedImages = placedImages;
     this.session = session;
     this.outdated = outdated;
     session.onOutdated = outdated;
@@ -334,8 +350,12 @@ export class RemoteClient implements Client {
    * Start on a client host connected to the core: the values every client shows from its first screen. `outdated` hears
    * a core that came back with contracts newer than this client's.
    */
-  static async open(host: Host<Principal>, outdated: () => void): Promise<RemoteClient> {
-    return new RemoteClient(host, await Lasting.open(host, Session, {}), outdated);
+  static async open(
+    host: Host<Principal>,
+    outdated: () => void,
+    placedImages: boolean,
+  ): Promise<RemoteClient> {
+    return new RemoteClient(host, await Lasting.open(host, Session, {}), outdated, placedImages);
   }
 
   /** How long a lost core is waited for: longer while it installs an update. */

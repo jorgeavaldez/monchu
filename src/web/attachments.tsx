@@ -5,17 +5,19 @@
  */
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { signal, useSignal } from "@preact/signals";
-import { useRef } from "preact/hooks";
+import { useEffect, useRef } from "preact/hooks";
 import {
   ATTACHMENT_MAX_BYTES,
   ATTACHMENTS_PER_MESSAGE,
   attachmentName,
   formatBytes,
   imageFileName,
+  placeOf,
   toBase64,
   type AttachedFile,
   type Attachment,
 } from "../api/attachments.ts";
+import { fetchImage } from "./state.ts";
 
 type Pending = {
   key: number;
@@ -255,28 +257,97 @@ export function AttachmentTray() {
   );
 }
 
+const dataUrl = (image: ImageContent) => `data:${image.mimeType};base64,${image.data}`;
+
+/** Thumbnails already fetched, by place, newest last: another look at a conversation shows them at once. */
+const thumbnails = new Map<string, string>();
+const THUMBNAILS_KEPT = 300;
+
+/**
+ * One image of a transcript: a thumbnail, fetched as it comes near the screen, that opens to the whole image on a tap.
+ * Until it is there its box holds its height, so nothing under it moves much.
+ */
+function Thumbnail(props: { image: ImageContent; name: string }) {
+  const place = placeOf(props.image);
+  const key = place === undefined ? "" : `${place.entry}:${place.index}`;
+  const box = useRef<HTMLButtonElement>(null);
+  const small = useSignal(place === undefined ? dataUrl(props.image) : thumbnails.get(key));
+  const whole = useSignal<string | undefined>(undefined);
+  const open = useSignal(false);
+  const failed = useSignal(false);
+  // The conversation it is in, as it is first shown: another one may be on screen when the answer comes.
+  const fetched = useRef(place === undefined ? undefined : fetchImage(place));
+  const load = async (thumbnail: boolean) => {
+    failed.value = false;
+    try {
+      const image = await fetched.current?.(thumbnail);
+      if (image === undefined) return;
+      if (!thumbnail) {
+        whole.value = dataUrl(image);
+        return;
+      }
+      small.value = dataUrl(image);
+      thumbnails.set(key, small.value);
+      const [oldest] = thumbnails.keys();
+      if (thumbnails.size > THUMBNAILS_KEPT && oldest !== undefined) thumbnails.delete(oldest);
+    } catch {
+      failed.value = true;
+    }
+  };
+  useEffect(() => {
+    if (box.current === null || small.peek() !== undefined) return;
+    const near = new IntersectionObserver(
+      (seen) => {
+        if (!seen.some((each) => each.isIntersecting)) return;
+        near.disconnect();
+        void load(true);
+      },
+      { rootMargin: "100% 0px" },
+    );
+    near.observe(box.current);
+    return () => near.disconnect();
+  }, []);
+  const source = open.value ? (whole.value ?? small.value) : small.value;
+  return (
+    <button
+      ref={box}
+      type="button"
+      class={`thumbnail${open.value ? " open" : ""}`}
+      aria-label={`${open.value ? "close" : "open"} ${props.name}`}
+      aria-expanded={open.value}
+      aria-busy={source === undefined && !failed.value}
+      onClick={() => {
+        if (small.value === undefined) {
+          if (failed.value) void load(true);
+          return;
+        }
+        open.value = !open.value;
+        if (open.value && whole.value === undefined && place !== undefined) void load(false);
+      }}
+    >
+      {source === undefined ? null : <img src={source} alt={props.name} />}
+      {failed.value ? <span>{props.name} · didn't load, tap to try again</span> : null}
+    </button>
+  );
+}
+
 /** A sent message's or tool result's images and files: images as thumbnails that open full size on a tap, files by name. */
 export function UserAttachments(props: {
   files: readonly AttachedFile[];
   images: readonly ImageContent[];
 }) {
-  const open = useSignal<number | undefined>(undefined);
   if (props.files.length === 0 && props.images.length === 0) return null;
   // An image file's line says the image follows; the others are listed by name.
   const listed = props.files.filter((file) => !file.detail?.startsWith("shown"));
   return (
     <div class="attached">
       {props.images.map((image, index) => (
-        <img
+        <Thumbnail
           key={index}
-          class={open.value === index ? "open" : ""}
-          src={`data:${image.mimeType};base64,${image.data}`}
-          alt={
+          image={image}
+          name={
             props.files.filter((file) => file.detail?.startsWith("shown"))[index]?.name ?? "image"
           }
-          onClick={() => {
-            open.value = open.value === index ? undefined : index;
-          }}
         />
       ))}
       {listed.map((file) => (
