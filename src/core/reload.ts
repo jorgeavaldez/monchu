@@ -18,7 +18,6 @@ import { FffFinders } from "./tools/fff.ts";
 import type { ClaudeTools } from "./tools/tool-search.ts";
 import { HomeCheck } from "./home-check.ts";
 import { autoCompactCommand } from "./context-cap.ts";
-import { describeContextCap } from "./config.ts";
 import { Vault } from "./secrets/vault.ts";
 import type { McpSignInPrompt } from "./mcp/auth.ts";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
@@ -37,6 +36,7 @@ import {
 import type { BudgetLevel } from "./identity.ts";
 import {
   loadConfig,
+  saveCompactAt,
   savePluginSettings,
   saveRole,
   type ModelRole,
@@ -76,6 +76,7 @@ export class Extensions {
   private readonly plugins: Plugins;
   private readonly report: (warning: string) => void;
   private readonly inputs: BuildInputs;
+  private readonly reloadHost: () => Promise<unknown>;
   /** The home's last check; see `home-check.ts`. */
   readonly homeCheck: HomeCheck;
   private current: Build;
@@ -100,8 +101,10 @@ export class Extensions {
     registry: Registry,
     inputs: BuildInputs,
     homeCheck: HomeCheck,
+    reloadHost: () => Promise<unknown>,
   ) {
     this.homeCheck = homeCheck;
+    this.reloadHost = reloadHost;
     this.plugins = plugins;
     this.registry = registry;
     this.inputs = inputs;
@@ -131,6 +134,8 @@ export class Extensions {
       tellFront?: (summary: string, text: string) => void;
       /** Safe mode: no home plugin runs. */
       safe?: boolean;
+      /** The backend's reload, for a command that changes the config. */
+      reload?: () => Promise<unknown>;
     } = {},
   ): Promise<Extensions> {
     const skippedFiles = new Set<string>();
@@ -214,6 +219,7 @@ export class Extensions {
       registry,
       inputs,
       homeCheck,
+      options.reload ?? (() => Promise.reject(new Error("Nothing reloads this config"))),
     );
     extensions.warned = build.warnings;
     for (const warning of build.warnings) report(warning);
@@ -273,18 +279,25 @@ export class Extensions {
     change: Partial<ModelRole>,
     check: (saved: ModelRole) => void,
   ): Promise<ModelRole> {
-    while (this.reloading !== undefined || this.saving !== undefined)
-      await Promise.allSettled([this.reloading, this.saving]);
-    const saving = saveRole(this.home, role, change, check, this.current.config[role]);
-    this.saving = saving;
-    try {
-      const saved = await saving;
+    return this.save(async () => {
+      const saved = await saveRole(this.home, role, change, check, this.current.config[role]);
       const config = this.current.config;
       this.current = {
         ...this.current,
         config: { ...config, [role]: saved, chosen: { ...config.chosen, [role]: true } },
       };
       return saved;
+    });
+  }
+
+  /** Run `write`, a change to `config.json`, once no reload or other save runs, and hold them off until it ends. */
+  private async save<T>(write: () => Promise<T>): Promise<T> {
+    while (this.reloading !== undefined || this.saving !== undefined)
+      await Promise.allSettled([this.reloading, this.saving]);
+    const saving = write();
+    this.saving = saving;
+    try {
+      return await saving;
     } finally {
       this.saving = undefined;
     }
@@ -299,24 +312,15 @@ export class Extensions {
     value: JsonValue | undefined,
     where: "home" | "device",
   ): Promise<void> {
-    while (this.reloading !== undefined || this.saving !== undefined)
-      await Promise.allSettled([this.reloading, this.saving]);
-    const saving =
-      where === "device"
-        ? saveDeviceSettings(this.home, name, value)
-        : savePluginSettings(this.home, name, value);
-    this.saving = saving;
-    try {
-      await saving;
-      if (where === "device") return;
+    await this.save(async () => {
+      if (where === "device") return saveDeviceSettings(this.home, name, value);
+      await savePluginSettings(this.home, name, value);
       const config = this.current.config;
       const plugins = { ...config.plugins };
       if (value === undefined) delete plugins[name];
       else plugins[name] = value;
       this.current = { ...this.current, config: { ...config, plugins } };
-    } finally {
-      this.saving = undefined;
-    }
+    });
   }
 
   /** A client's pause, resume or run now of a job, by the jobs of the running build. */
@@ -357,10 +361,16 @@ export class Extensions {
   /** Monchu's own slash commands, then the plugins' as of the last build. */
   get commands(): readonly PluginCommandEntry[] {
     return [
-      autoCompactCommand(
-        () => this.current.settings.autoCompact,
-        () => describeContextCap(this.current.settings),
-      ),
+      autoCompactCommand({
+        settings: () => this.settings,
+        models: this.models,
+        save: async (model, at) => {
+          await this.save(() => saveCompactAt(this.home, model, at));
+          await this.reloadHost();
+          // A reload that ran already may have read the config before this save.
+          if (this.settings.compactAt[model] !== at) await this.reloadHost();
+        },
+      }),
       ...this.current.plugins.commands,
     ];
   }

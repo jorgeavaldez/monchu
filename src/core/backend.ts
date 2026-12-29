@@ -42,7 +42,8 @@ import { takeLock } from "./lock.ts";
 import { findRoot, rootRecord, RootsDoc, type RootRecord } from "./agents/root-records.ts";
 import { currentRoot, summarize, SUMMARY_KINDS } from "./agents/roots.ts";
 import {
-  contextCapPercent,
+  contextCap,
+  resolveSettings,
   isThinkingLevel,
   loadStartupConfig,
   thinkingLevels,
@@ -192,7 +193,7 @@ export class Monchu implements Client {
     const cap = new ContextCap(
       harness,
       models,
-      (window) => contextCapPercent(this.extensions.settings, window),
+      (model) => contextCap(this.extensions.settings, model),
       () => this.extensions.settings.autoCompact,
       (error) => {
         if (this.closing === undefined)
@@ -264,12 +265,14 @@ export class Monchu implements Client {
       // A broken config.json must not keep Monchu from opening: what is invalid keeps its default, and says why.
       const written = await loadStartupConfig(home);
       phase("config");
+      const opening = resolveSettings(written.settings);
       const models = await openModels(
         home,
         devProvider,
         written.claude,
         (warning) => reports.report(warning),
         () => extensions?.claude,
+        () => extensions?.settings ?? opening,
       );
       const { config, warnings } = await configuredRoles(models, written);
       for (const warning of warnings) reports.report(warning);
@@ -281,6 +284,7 @@ export class Monchu implements Client {
       let tellFront: (summary: string, text: string) => void = (summary, text) => {
         early.push([summary, text]);
       };
+      let reload = (): Promise<unknown> => Promise.reject(new Error("Monchu is still opening"));
       const loaded = await Extensions.load(
         models,
         config,
@@ -292,6 +296,7 @@ export class Monchu implements Client {
           tellFront: (summary, text) => tellFront(summary, text),
           vault,
           safe: options.safe ?? false,
+          reload: () => reload(),
         },
       );
       extensions = loaded;
@@ -353,6 +358,7 @@ export class Monchu implements Client {
       );
       log.write("info", "core.open", "opened", phases);
       observeBudget = (levels) => backend.observeBudget(levels);
+      reload = () => backend.reload();
       tellHome = (problems, from) => backend.tellHome(problems, from);
       tellFront = (summary, text) => backend.tellFront(summary, text);
       // A failed storage call closes the Session for good, and every later call rejects: say why, once.

@@ -6,7 +6,6 @@ import {
 } from "@earendil-works/pi-ai/utils/estimate";
 import {
   CompactionTask,
-  DEFAULT_COMPACTION_POLICY,
   defineExtension,
   hook,
   LiveDoc,
@@ -20,12 +19,15 @@ import {
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { contextCapPercent, resolveSettings, type RunSettings, type Settings } from "./config.ts";
+import {
+  COMPACTION_ROOM,
+  contextCap,
+  resolveSettings,
+  type RunSettings,
+  type Settings,
+} from "./config.ts";
 import { AutoCompactDoc, autoCompacts, CAP_COMPACTION } from "./context-cap.ts";
 import { formatSkillsForPrompt, loadSkills, type ResourceDiagnostic } from "./skills/index.ts";
-
-/** How far below the end of a model's window a compaction starts whatever turned the cap's off. */
-const WINDOW_ROOM = DEFAULT_COMPACTION_POLICY.backgroundTokens;
 
 /**
  * Where Durable compacts each model's conversations in the middle of a run: at the model's cap, beside the run, which
@@ -34,14 +36,13 @@ const WINDOW_ROOM = DEFAULT_COMPACTION_POLICY.backgroundTokens;
  */
 function capPolicies(settings: Settings, models: Pick<Models, "getModels">) {
   return Object.fromEntries(
-    models.getModels().flatMap(({ provider, id, contextWindow }) => {
-      const percent = contextCapPercent(settings, contextWindow);
-      if (percent === undefined) return [];
-      const backgroundTokens =
-        contextWindow -
-        settings.compaction.reserveTokens -
-        Math.floor((contextWindow * percent) / 100);
-      return backgroundTokens <= WINDOW_ROOM ? [] : [[`${provider}/${id}`, { backgroundTokens }]];
+    models.getModels().flatMap((model) => {
+      const cap = contextCap(settings, model);
+      if (cap === undefined) return [];
+      const backgroundTokens = model.contextWindow - settings.compaction.reserveTokens - cap;
+      return backgroundTokens <= COMPACTION_ROOM
+        ? []
+        : [[`${model.provider}/${model.id}`, { backgroundTokens }]];
     }),
   );
 }
@@ -180,9 +181,9 @@ export function createContext(
               );
               if (
                 awaited !== true &&
-                ((left > WINDOW_ROOM &&
+                ((left > COMPACTION_ROOM &&
                   !autoCompacts(toggled, api.conversationId, settings.autoCompact)) ||
-                  (last !== undefined && tokens < last + WINDOW_ROOM))
+                  (last !== undefined && tokens < last + COMPACTION_ROOM))
               )
                 return { kind: "decline" as const };
               tried.set(api.conversationId, tokens);

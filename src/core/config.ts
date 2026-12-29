@@ -22,6 +22,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { DEFAULT_COMPACTION_POLICY } from "@earendil-works/pi-durable";
 import type { TerminalCapabilities } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -56,6 +57,11 @@ export type RunSettings = {
      * percent for every model, or percents by the smallest window they apply to, such as `{ "0": 70, "1000000": 40 }`.
      */
     maxContextPercent?: number | Record<string, number>;
+    /**
+     * Where one model's conversations compact instead, by `provider/modelId`: a size in tokens, or `max` for all the
+     * model supports. A size past the model's default window opens its largest one. `/autocompact` sets it.
+     */
+    compactAt?: Record<string, number | "max">;
     /** Whether the cap compacts on its own; `/autocompact` changes it on a device, everywhere or per conversation. */
     auto?: boolean;
   };
@@ -85,8 +91,11 @@ export type RunSettings = {
 
 export type Settings = ReturnType<typeof resolveSettings>;
 
-/** 40% of a 1M window (400k), 70% of anything smaller (190k of Codex's 272k). */
-const DEFAULT_CONTEXT_CAP: Record<string, number> = { 0: 70, 1000000: 40 };
+/** 40% of a 1M window (400k), 38% of a 500k one and 70% of anything smaller (both 190k on Codex). */
+const DEFAULT_CONTEXT_CAP: Record<string, number> = { 0: 70, 500000: 38, 1000000: 40 };
+
+/** Room above a compaction's start for what a run adds while the summary is written. */
+export const COMPACTION_ROOM = DEFAULT_COMPACTION_POLICY.backgroundTokens;
 
 /**
  * The prompt cache lifetimes Monchu gets, as it asks for the longest retention each offers: Anthropic's 1h TTL
@@ -99,22 +108,46 @@ const DEFAULT_CACHE_WINDOWS: Record<string, number> = {
   "openai-codex": 30,
 };
 
-/** The cap's tiers for people: "40% of 1M windows, 70% of smaller". */
-export function describeContextCap(settings: Settings): string {
-  const size = (tokens: number) =>
-    tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}k`;
-  return settings.contextCap
-    .map(({ window, percent }, index) =>
-      window === 0
-        ? `${percent}% of ${index === 0 ? "every window" : "smaller"}`
-        : `${percent}% of ${size(window)}${index === 0 ? " windows" : ""}`,
-    )
-    .join(", ");
+/** What a context cap reads of a catalog model. */
+export type WindowModel = {
+  readonly provider: string;
+  readonly id: string;
+  readonly contextWindow: number;
+};
+
+/**
+ * The most a `window` holds before its conversations compact, with room for the answer and a summary's making; a window
+ * too small to spare that room holds 70% of itself.
+ */
+function fullWindow(settings: Settings, window: number): number {
+  return Math.max(
+    window - settings.compaction.reserveTokens - COMPACTION_ROOM,
+    Math.floor(window * 0.7),
+  );
 }
 
-/** The share of a `window`-token context window past which a conversation compacts; `undefined` for none. */
-export function contextCapPercent(settings: Settings, window: number): number | undefined {
-  return settings.contextCap.find((tier) => window >= tier.window)?.percent;
+/**
+ * The window `model` runs with: its provider's default, or `max`, the largest it supports, once `compactAt` asks for
+ * more than the default holds.
+ */
+export function modelWindow(settings: Settings, model: WindowModel, max: number): number {
+  const at = settings.compactAt[`${model.provider}/${model.id}`];
+  return at === "max" || (at !== undefined && at > fullWindow(settings, model.contextWindow))
+    ? Math.max(max, model.contextWindow)
+    : model.contextWindow;
+}
+
+/** The size in tokens past which `model`'s conversations compact; `undefined` for none. */
+export function contextCap(settings: Settings, model: WindowModel): number | undefined {
+  // A model whose window is unknown.
+  if (model.contextWindow <= 0) return undefined;
+  const at = settings.compactAt[`${model.provider}/${model.id}`];
+  if (at !== undefined) {
+    const full = fullWindow(settings, model.contextWindow);
+    return at === "max" ? full : Math.min(at, full);
+  }
+  const percent = settings.contextCap.find((tier) => model.contextWindow >= tier.window)?.percent;
+  return percent === undefined ? undefined : Math.floor((model.contextWindow * percent) / 100);
 }
 
 /** A model's prompt cache lifetime in milliseconds; `undefined` when unknown or turned off. */
@@ -176,6 +209,7 @@ export function resolveSettings(settings: RunSettings) {
       .map(([window, percent]) => ({ window: Number(window), percent }))
       .toSorted((a, b) => b.window - a.window),
     cacheWindowMinutes: { ...DEFAULT_CACHE_WINDOWS, ...settings.cacheWindowMinutes },
+    compactAt: { ...settings.compaction?.compactAt },
     autoCompact: settings.compaction?.auto ?? true,
     providerRetry: {
       timeoutMs: settings.retry?.provider?.timeoutMs,
@@ -543,6 +577,7 @@ function runSettings(value: unknown): RunSettings {
       "reserveTokens",
       "keepRecentTokens",
       "maxContextPercent",
+      "compactAt",
       "auto",
     ]);
     settings.compaction = {};
@@ -568,6 +603,19 @@ function runSettings(value: unknown): RunSettings {
             throw new Error(`${field} keys must be window sizes in tokens, such as "1000000"`);
           return [window, percent(value, `${field}.${window}`)];
         }),
+      );
+    }
+    const at = value.compaction.compactAt;
+    if (at !== undefined) {
+      if (typeof at !== "object" || at === null || Array.isArray(at))
+        throw new Error(
+          "settings.compaction.compactAt must be an object of token sizes by provider/modelId",
+        );
+      settings.compaction.compactAt = Object.fromEntries(
+        Object.entries(at).map(([model, size]) => [
+          model,
+          size === "max" ? size : integer(size, `settings.compaction.compactAt.${model}`, 1),
+        ]),
       );
     }
   }
@@ -741,16 +789,53 @@ export async function savePluginSettings(
   name: string,
   settings: JsonValue | undefined,
 ): Promise<void> {
+  await editConfig(home, (value) => withKey(value, ["plugins", name], settings));
+}
+
+/**
+ * Save where one model's conversations compact as `settings.compaction.compactAt` in `<home>/config.json` (`undefined`
+ * returns it to the default), keeping every other field as written.
+ */
+export async function saveCompactAt(
+  home: string,
+  model: string,
+  at: number | "max" | undefined,
+): Promise<void> {
+  await editConfig(home, (value) =>
+    withKey(value, ["settings", "compaction", "compactAt", model], at),
+  );
+}
+
+/** `value` with the field at `path` set, or removed with the objects that leaves empty. */
+function withKey(
+  value: Record<string, unknown>,
+  [key, ...rest]: readonly string[],
+  field: unknown,
+): Record<string, unknown> {
+  if (key === undefined) return value;
+  const next = { ...value };
+  const inner = next[key];
+  const changed = rest.length === 0 ? field : withKey(isObject(inner) ? inner : {}, rest, field);
+  if (
+    changed === undefined ||
+    (rest.length > 0 && isObject(changed) && !Object.keys(changed).length)
+  )
+    delete next[key];
+  else next[key] = changed;
+  return next;
+}
+
+/** Replace `<home>/config.json` with its edited value, once the startup validator accepts both. */
+async function editConfig(
+  home: string,
+  edit: (value: Record<string, unknown>) => Record<string, unknown>,
+): Promise<void> {
   const path = join(home, "config.json");
   const raw = await readRaw(path);
   const value = raw === undefined ? {} : parseJson(raw, path);
   parseConfig(value, path);
   if (!isObject(value)) throw new Error(`Invalid ${path}: expected a JSON object`);
-  const plugins = isObject(value.plugins) ? { ...value.plugins } : {};
-  if (settings === undefined) delete plugins[name];
-  else plugins[name] = settings;
-  const next: Record<string, unknown> = { ...value, plugins };
-  if (Object.keys(plugins).length === 0) delete next.plugins;
+  const next = edit(value);
   parseConfig(next, path);
   await replaceFile(path, next);
 }

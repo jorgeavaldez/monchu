@@ -1,5 +1,6 @@
-import type { Models } from "@earendil-works/pi-ai";
+import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import {
+  AgentDoc,
   AssistantEntry,
   defineDoc,
   InboxDoc,
@@ -11,6 +12,8 @@ import {
 import { GOALS_COMPACTION_FOCUS } from "./agents/goals.ts";
 import { rootRecord, RootsDoc } from "./agents/root-records.ts";
 import { WorkersDoc } from "./agents/workers.ts";
+import { contextCap, type Settings } from "./config.ts";
+import { maxWindow } from "./models/codex.ts";
 import type { PluginCommandEntry } from "./plugins.ts";
 import type { Context } from "@earendil-works/chord/context";
 
@@ -37,25 +40,52 @@ export function autoCompacts(
   return state?.conversations[String(id)] ?? state?.all ?? configured;
 }
 
+const size = (tokens: number) =>
+  tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}k`;
+
+/** A size as people type it: `400k`, `1M`, `400000`, or `400` for 400k; `undefined` for anything else. */
+function tokensOf(text: string): number | undefined {
+  const [, digits, unit] = /^(\d+(?:\.\d+)?)([km]?)$/i.exec(text) ?? [];
+  if (digits === undefined) return undefined;
+  const value = Number(digits);
+  const scale = unit?.toLowerCase() === "m" ? 1_000_000 : unit || value < 1000 ? 1000 : 1;
+  return Math.round(value * scale) || undefined;
+}
+
+/** Where `model` compacts in its window, and what is left to open: "gpt-6 compacts at 190k of its 272k window". */
+function describeCap(settings: Settings, model: Model<Api>): string {
+  const cap = contextCap(settings, model);
+  const max = maxWindow(model);
+  return [
+    `${model.id} compacts at ${cap === undefined ? "the end" : size(cap)} of its ${size(model.contextWindow)} window`,
+    ...(max > model.contextWindow ? [`/autocompact max opens ${size(max)}`] : []),
+  ].join(" · ");
+}
+
 /**
  * `/autocompact [on|off] [here|<worker>]`: show or set whether the cap compacts on its own, everywhere on this device,
- * in the conversation the client shows (`here`), or in one of the root's workers by name.
+ * in the conversation the client shows (`here`), or in one of the root's workers by name. With a size, `max` or
+ * `default`, it moves the cap of that conversation's model in every conversation, saved in the config.
  */
-export function autoCompactCommand(
-  configured: () => boolean,
-  caps: () => string,
-): PluginCommandEntry {
+export function autoCompactCommand(host: {
+  readonly settings: () => Settings;
+  readonly models: Pick<Models, "getModel">;
+  /** Save where a model compacts (`undefined`: the default) and apply it. */
+  readonly save: (model: string, at: number | "max" | undefined) => Promise<void>;
+}): PluginCommandEntry {
   return {
     name: "autocompact",
     plugin: "monchu",
-    usage: "[on|off] [here|<worker>]",
+    usage: "[on|off|<size>|max|default] [here|<worker>]",
     description:
-      "automatic compaction at the context cap: show it, or turn it on or off everywhere, here or for a worker",
+      "automatic compaction: show it, turn it on or off, or set how much context the model holds first (400k, max, default)",
     handler: async (args, ctx) => {
       const [action, target, ...extra] = args.trim().split(/\s+/).filter(Boolean);
-      if (extra.length > 0 || (action !== undefined && action !== "on" && action !== "off"))
-        throw new Error("Usage: /autocompact [on|off] [here|<worker>]");
-      const line = await ctx.commit(async (tx) => {
+      const toggle = action === undefined || action === "on" || action === "off";
+      const at = action === undefined || action === "max" ? action : tokensOf(action);
+      if (extra.length > 0 || (!toggle && action !== "default" && at === undefined))
+        throw new Error("Usage: /autocompact [on|off|<size>|max|default] [here|<worker>]");
+      const { on, where, model } = await ctx.commit(async (tx) => {
         const state = await tx.doc(AutoCompactDoc);
         let id: ConversationId | undefined;
         if (target === "here") id = ctx.conversationId;
@@ -67,14 +97,35 @@ export function autoCompactCommand(
         }
         const where =
           target === undefined ? "everywhere" : target === "here" ? "here" : `for ${target}`;
-        if (action !== undefined) {
+        if (toggle && action !== undefined) {
           if (id === undefined) state.all = action === "on";
           else state.conversations[String(id)] = action === "on";
         }
-        const on = autoCompacts(state, id ?? ctx.conversationId, configured());
-        return `automatic compaction ${on ? "on" : "off"} ${action === undefined ? "here" : where} · ${caps()}`;
+        id ??= ctx.conversationId;
+        const ref = (await tx.doc(AgentDoc, id)).model;
+        return {
+          on: autoCompacts(state, id, host.settings().autoCompact),
+          where: action === undefined && target === undefined ? "here" : where,
+          model: ref && { provider: ref.provider, modelId: ref.modelId },
+        };
       });
-      ctx.ui.notify(line);
+      const found = () =>
+        model === undefined ? undefined : host.models.getModel(model.provider, model.modelId);
+      if (!toggle) {
+        const current = found();
+        if (current === undefined) throw new Error("This conversation has no model to size");
+        const max = maxWindow(current);
+        if (typeof at === "number" && at > max)
+          throw new Error(`${current.id} holds at most ${size(max)}`);
+        await host.save(`${current.provider}/${current.id}`, at);
+      }
+      const now = found();
+      ctx.ui.notify(
+        [
+          `automatic compaction ${on ? "on" : "off"}${toggle ? ` ${where}` : ""}`,
+          ...(now === undefined ? [] : [describeCap(host.settings(), now)]),
+        ].join(" · "),
+      );
     },
   };
 }
@@ -90,16 +141,16 @@ const WORKER_COMPACTION_FOCUS =
   "Keep the worker's line and brief, the user's own decisions and words, what is done and checked, what is left, open asks, and every workspace, branch, file and artifact it left.";
 
 /**
- * Compacts a conversation once a final answer leaves its context above `percent(window)` of its model's window, so its
- * next turn starts small however late it comes: Durable compacts only as a request starts, when the prompt cache of an
- * idle conversation may be gone. A run that passes the cap is Durable's to compact, between its requests (see
- * `harnessSettings`). `undefined` turns it off for that window.
+ * Compacts a conversation once a final answer leaves its context above its model's cap, so its next turn starts small
+ * however late it comes: Durable compacts only as a request starts, when the prompt cache of an idle conversation may be
+ * gone. A run that passes the cap is Durable's to compact, between its requests (see `harnessSettings`). `undefined`
+ * turns it off for that model.
  */
 export class ContextCap {
   private readonly pending = new Set<ConversationId>();
   private readonly harness: Harness;
   private readonly models: Pick<Models, "getModel">;
-  private readonly percent: (window: number) => number | undefined;
+  private readonly cap: (model: Model<Api>) => number | undefined;
   private readonly auto: () => boolean;
   private readonly report: (error: unknown) => void;
   private readonly context: Context;
@@ -107,14 +158,14 @@ export class ContextCap {
   constructor(
     harness: Harness,
     models: Pick<Models, "getModel">,
-    percent: (window: number) => number | undefined,
+    cap: (model: Model<Api>) => number | undefined,
     auto: () => boolean,
     report: (error: unknown) => void,
     context: Context,
   ) {
     this.harness = harness;
     this.models = models;
-    this.percent = percent;
+    this.cap = cap;
     this.auto = auto;
     this.report = report;
     this.context = context;
@@ -142,14 +193,10 @@ export class ContextCap {
     if (!autoCompacts(toggled, id, this.auto())) return;
     const conversation = await this.harness.conversation(id, this.context);
     if (conversation === undefined) return;
-    const { model } = await conversation.agent(this.context);
-    const window =
-      model === undefined
-        ? undefined
-        : this.models.getModel(model.provider, model.modelId)?.contextWindow;
-    if (window === undefined || window <= 0) return;
-    const percent = this.percent(window);
-    if (percent === undefined || tokens <= (window * percent) / 100) return;
+    const ref = (await conversation.agent(this.context)).model;
+    const model = ref && this.models.getModel(ref.provider, ref.modelId);
+    const cap = model && this.cap(model);
+    if (cap === undefined || tokens <= cap) return;
     // The answer's commit may come before the one that ends its run.
     await conversation.waitForIdle(this.context);
     let live = await this.harness.snapshot(LiveDoc, id, this.context);

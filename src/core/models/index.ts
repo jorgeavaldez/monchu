@@ -5,7 +5,14 @@ import {
   type Provider,
 } from "@earendil-works/pi-ai";
 import { join } from "node:path";
-import { defaultConfig, type ClaudeConfig, type ModelRole, type MonchuConfig } from "../config.ts";
+import {
+  defaultConfig,
+  resolveSettings,
+  type ClaudeConfig,
+  type ModelRole,
+  type MonchuConfig,
+  type Settings,
+} from "../config.ts";
 import { OpenCodeGo, OpenCodeZen, OpenRouter } from "./api-key.ts";
 import { createClaudeCodeProvider } from "./claude-code.ts";
 import type { ClaudeTools } from "../tools/tool-search.ts";
@@ -28,6 +35,8 @@ export async function openModels(
   report: (warning: string) => void = () => {},
   /** The current build's tool declarations on the Claude Code bridge. */
   claudeTools: () => ClaudeTools | undefined = () => undefined,
+  /** The current run settings, which can open a Codex model's largest window. */
+  settings: () => Settings = () => resolveSettings({}),
 ): Promise<MutableModels> {
   const credentials = new FileCredentials(join(home, "auth.json"));
   // Validate existing credentials and initialize a fresh store before opening Durable. A broken file never keeps Monchu
@@ -40,7 +49,7 @@ export async function openModels(
       ),
     );
   const models = createModels({ credentials });
-  models.setProvider(createCodexProvider());
+  models.setProvider(createCodexProvider(undefined, settings));
   models.setProvider(Cloudflare);
   models.setProvider(createClaudeCodeProvider(home, claude, undefined, claudeTools));
   models.setProvider(OpenCodeGo);
@@ -48,7 +57,7 @@ export async function openModels(
   models.setProvider(OpenRouter);
   if (devProvider !== undefined)
     models.setProvider(
-      devProvider.id === "openai-codex" ? createCodexProvider(devProvider) : devProvider,
+      devProvider.id === "openai-codex" ? createCodexProvider(devProvider, settings) : devProvider,
     );
   return models;
 }

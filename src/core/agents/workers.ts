@@ -1,6 +1,8 @@
 import {
   cleanupSessionResources,
   getSupportedThinkingLevels,
+  type Api,
+  type Model,
   type Models,
 } from "@earendil-works/pi-ai";
 import { StringEnum } from "../string-enum.ts";
@@ -618,24 +620,23 @@ async function expiredHandoff(
   );
 }
 
-/** The share of a `window`-token context window a conversation is capped at; `undefined` for no cap. */
-export type ContextCapPercent = (window: number) => number | undefined;
+/** The tokens a model's conversations are capped at; `undefined` for no cap. */
+export type ModelCap = (model: Model<Api>) => number | undefined;
 
 /** A worker's context against its cap: the size its newest reply reported, and the cap its model's window gives. */
 async function contextLoad(
   tx: Tx,
   models: Pick<Models, "getModel">,
   conversationId: ConversationId,
-  contextCap: ContextCapPercent,
+  contextCap: ModelCap,
 ): Promise<{ tokens: number; cap: number } | undefined> {
   const { contextTokens } = await lastActivity(tx, conversationId);
-  const model = (await tx.doc(AgentDoc, conversationId)).model;
-  const window =
-    model === undefined ? undefined : models.getModel(model.provider, model.modelId)?.contextWindow;
-  const percent = window === undefined ? undefined : contextCap(window);
-  if (contextTokens === undefined || window === undefined || percent === undefined)
-    return undefined;
-  return { tokens: contextTokens, cap: Math.floor((window * percent) / 100) };
+  const ref = (await tx.doc(AgentDoc, conversationId)).model;
+  const model = ref === undefined ? undefined : models.getModel(ref.provider, ref.modelId);
+  const cap = model === undefined ? undefined : contextCap(model);
+  return contextTokens === undefined || cap === undefined
+    ? undefined
+    : { tokens: contextTokens, cap };
 }
 
 /** What the parent hears of a worker past its context cap; `undefined` within it. */
@@ -664,7 +665,7 @@ type DeliveryState =
  * message settles, so a restart or a crash meanwhile costs it nothing. With `cacheWindow`, a worker idle past it starts
  * the message fresh, and with `contextCap`, a report from a worker past its cap says so.
  */
-function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ContextCapPercent) {
+function deliveryTask(cacheWindow?: CacheWindow, contextCap?: ModelCap) {
   /** What the parent hears of the settled input. */
   const conclude = async (
     task: DeliveryRun,
@@ -1178,7 +1179,7 @@ export function createWorkerTools(
   profiles: Record<string, WorkerProfile> = {},
   preload: readonly string[] = [],
   cacheWindow?: CacheWindow,
-  contextCap?: ContextCapPercent,
+  contextCap?: ModelCap,
 ) {
   const profilesText = profileList(profiles);
   return defineExtension({
@@ -1279,17 +1280,11 @@ export function createWorkerTools(
           );
           const now = Date.now();
           // The cap its model's window gives, for a worker on a known model.
-          const capOf = (model: string | undefined) => {
-            const slash = model?.indexOf("/") ?? -1;
-            if (model === undefined || slash < 0 || contextCap === undefined) return undefined;
-            const window = api.models.getModel(
-              model.slice(0, slash),
-              model.slice(slash + 1),
-            )?.contextWindow;
-            const percent = window === undefined ? undefined : contextCap(window);
-            return window === undefined || percent === undefined
-              ? undefined
-              : Math.floor((window * percent) / 100);
+          const capOf = (ref: string | undefined) => {
+            const slash = ref?.indexOf("/") ?? -1;
+            if (ref === undefined || slash < 0) return undefined;
+            const model = api.models.getModel(ref.slice(0, slash), ref.slice(slash + 1));
+            return model === undefined ? undefined : contextCap?.(model);
           };
           return {
             output: [

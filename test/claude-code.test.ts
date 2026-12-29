@@ -81,8 +81,10 @@ describe("Claude Code subscription provider", () => {
         provider.getModels().find((model) => model.id === "claude-sonnet-4-6")?.contextWindow,
       ).toBe(sonnet);
       expect(
-        provider.getModels().find((model) => model.id === "claude-opus-5-5")?.contextWindow,
-      ).toBe(1000000);
+        ["claude-opus-5-5", "claude-haiku-5-5"].map(
+          (id) => provider.getModels().find((model) => model.id === id)?.contextWindow,
+        ),
+      ).toEqual([1000000, 1000000]);
     }
   });
 
@@ -91,9 +93,9 @@ describe("Claude Code subscription provider", () => {
     const fable = (plan: ClaudeConfig["plan"]) =>
       createClaudeCodeProvider(value.directory, { ...config, plan })
         .getModels()
-        .map((model) => model.id)
-        .filter((id) => id.includes("fable"));
-    expect(fable("max")).toContain("claude-fable-5-2");
+        .filter((model) => model.id.includes("fable"))
+        .map((model) => [model.id, model.contextWindow]);
+    expect(fable("max")).toContainEqual(["claude-fable-5-2", 1_000_000]);
     expect(fable("pro")).toEqual([]);
   });
 

@@ -7,8 +7,11 @@ import {
   type Conversation,
   type Harness,
 } from "@earendil-works/pi-durable";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
+import { Monchu } from "../src/core/backend.ts";
 import { autoCompactCommand, ContextCap } from "../src/core/context-cap.ts";
 import { resolveSettings } from "../src/core/config.ts";
 import { createContext, harnessSettings } from "../src/core/context.ts";
@@ -38,7 +41,7 @@ describe("context cap", () => {
       const cap = new ContextCap(
         harness,
         value.models,
-        () => percent,
+        (model) => percent && (model.contextWindow * percent) / 100,
         () => true,
         (error) => reports.push(error),
         context,
@@ -48,10 +51,11 @@ describe("context cap", () => {
         end: () => {},
       });
       const stop = () => observation.detach();
-      const command = autoCompactCommand(
-        () => true,
-        () => "40% of 1M windows",
-      );
+      const command = autoCompactCommand({
+        settings: () => resolveSettings({ compaction: { maxContextPercent: 40 } }),
+        models: value.models,
+        save: async () => {},
+      });
       const said: string[] = [];
       for (const toggle of toggles)
         await command.handler(toggle, {
@@ -64,8 +68,8 @@ describe("context cap", () => {
       expect(said).toEqual(
         toggles.map((toggle) =>
           toggle === "off"
-            ? "automatic compaction off everywhere · 40% of 1M windows"
-            : "automatic compaction on here · 40% of 1M windows",
+            ? "automatic compaction off everywhere · faux-1 compacts at 80k of its 200k window"
+            : "automatic compaction on here · faux-1 compacts at 80k of its 200k window",
         ),
       );
 
@@ -149,10 +153,11 @@ describe("context cap", () => {
           value.models,
         ),
       );
-      const command = autoCompactCommand(
-        () => true,
-        () => "",
-      );
+      const command = autoCompactCommand({
+        settings: () => settings,
+        models: value.models,
+        save: async () => {},
+      });
       for (const toggle of toggles)
         await command.handler(toggle, {
           root: root.id,
@@ -373,5 +378,49 @@ describe("context cap", () => {
     stop();
     expect(value.reports).toEqual([]);
     await harness.close(context);
+  });
+
+  it("moves one model's cap past its default window, up to all it supports, and back", async () => {
+    const value = await setup();
+    const file = join(value.directory, "config.json");
+    const astra = { provider: "openai-codex", modelId: "gpt-6.3-astra" };
+    const config = { front: { ...astra, thinkingLevel: "low" }, settings: { theme: "dark" } };
+    await writeFile(file, JSON.stringify(config));
+    const backend = await Monchu.open(value.directory, value.faux.provider);
+    try {
+      const root = backend.root(await backend.currentRoot());
+      const window = () => backend.model(astra)?.contextWindow;
+      const other = backend.model({ ...astra, modelId: "gpt-6.2-sol" })?.contextWindow;
+      expect(await root.command("autocompact", "")).toBe(
+        "automatic compaction on here · gpt-6.3-astra compacts at 190k of its 272k window · /autocompact max opens 872k",
+      );
+      // A size the default window holds leaves the window alone.
+      expect(await root.command("autocompact", "220k")).toBe(
+        "automatic compaction on · gpt-6.3-astra compacts at 220k of its 272k window · /autocompact max opens 872k",
+      );
+      expect(await root.command("autocompact", "400")).toBe(
+        "automatic compaction on · gpt-6.3-astra compacts at 400k of its 872k window",
+      );
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+        ...config,
+        settings: {
+          theme: "dark",
+          compaction: { compactAt: { "openai-codex/gpt-6.3-astra": 400_000 } },
+        },
+      });
+      expect(window()).toBe(872_000);
+      expect(backend.model({ ...astra, modelId: "gpt-6.2-sol" })?.contextWindow).toBe(other);
+      await expect(root.command("autocompact", "1M")).rejects.toThrow(
+        "gpt-6.3-astra holds at most 872k",
+      );
+      expect(await root.command("autocompact", "max")).toBe(
+        "automatic compaction on · gpt-6.3-astra compacts at 823k of its 872k window",
+      );
+      await root.command("autocompact", "default");
+      expect(window()).toBe(272_000);
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual(config);
+    } finally {
+      await backend.close();
+    }
   });
 });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   cacheWindowMs,
-  contextCapPercent,
+  contextCap,
   defaultConfig,
   loadConfig,
   loadStartupConfig,
@@ -333,9 +333,11 @@ describe("config", () => {
 
   it("caps context by window size and finds each model's cache window, by default and as configured", async () => {
     const defaults = resolveSettings((await loadConfig(await home({}))).settings);
-    expect(
-      [1_000_000, 272_000, 200_000].map((window) => contextCapPercent(defaults, window)),
-    ).toEqual([40, 70, 70]);
+    const cap = (settings: ReturnType<typeof resolveSettings>, contextWindow: number) =>
+      contextCap(settings, { provider: "p", id: "m", contextWindow });
+    expect([1_000_000, 500_000, 272_000, 200_000].map((window) => cap(defaults, window))).toEqual([
+      400_000, 190_000, 190_400, 140_000,
+    ]);
     expect(cacheWindowMs(defaults, { provider: "claude-code", modelId: "claude-opus-5-5" })).toBe(
       3_600_000,
     );
@@ -349,9 +351,9 @@ describe("config", () => {
       cacheWindowMinutes: { "openai-codex": 0, "claude-code/claude-haiku-5-5": 5 },
     };
     const configured = resolveSettings((await loadConfig(await home({ settings }))).settings);
-    expect(
-      [1_000_000, 500_000, 272_000].map((window) => contextCapPercent(configured, window)),
-    ).toEqual([50, 50, 80]);
+    expect([1_000_000, 500_000, 272_000].map((window) => cap(configured, window))).toEqual([
+      500_000, 250_000, 217_600,
+    ]);
     expect(
       cacheWindowMs(configured, { provider: "openai-codex", modelId: "gpt-6.1-sol" }),
     ).toBeUndefined();
@@ -362,7 +364,14 @@ describe("config", () => {
       3_600_000,
     );
     const flat = resolveSettings({ compaction: { maxContextPercent: 60 } });
-    expect([1_000_000, 200_000].map((window) => contextCapPercent(flat, window))).toEqual([60, 60]);
+    expect([1_000_000, 200_000].map((window) => cap(flat, window))).toEqual([600_000, 120_000]);
+    // All a model holds, whatever its size, and nothing for one whose window is unknown.
+    const full = resolveSettings({ compaction: { compactAt: { "p/m": "max" } } });
+    expect([872_000, 32_768, 0].map((window) => cap(full, window))).toEqual([
+      822_848,
+      22_937,
+      undefined,
+    ]);
   });
 
   it.each([
@@ -375,6 +384,7 @@ describe("config", () => {
     [{ settings: { compaction: { maxContextPercent: 101 } } }, "at most 100"],
     [{ settings: { compaction: { maxContextPercent: { "1m": 40 } } } }, "window sizes in tokens"],
     [{ settings: { compaction: { maxContextPercent: { 0: 0 } } } }, "maxContextPercent.0"],
+    [{ settings: { compaction: { compactAt: { "p/m": "all" } } } }, "compactAt.p/m"],
     [
       { settings: { cacheWindowMinutes: { anthropic: -1 } } },
       "settings.cacheWindowMinutes.anthropic",

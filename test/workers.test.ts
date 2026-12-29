@@ -1311,14 +1311,14 @@ describe("worker lifecycle", () => {
 
   it("flags a worker past its context cap in its report and status, and refuses it new asks", async () => {
     const value = await setup();
-    // A cap of 1% of the faux model's 128000-token window: any worker is past it after one answer.
+    // A cap this small, any worker is past after one answer.
     value.registry.install(
       createWorkerTools(
         () => fauxRole,
         {},
         [],
         undefined,
-        () => 1,
+        () => 1280,
       ),
     );
     route(

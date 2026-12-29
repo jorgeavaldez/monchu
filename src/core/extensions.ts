@@ -7,7 +7,7 @@ import { createMemory } from "./agents/memory.ts";
 import { Roots } from "./agents/roots.ts";
 import { createWorkerTools } from "./agents/workers.ts";
 import { RELOAD_TOOLS, type Build, type BuildInputs } from "./build.ts";
-import { cacheWindowMs, contextCapPercent } from "./config.ts";
+import { cacheWindowMs, contextCap } from "./config.ts";
 import { createContext } from "./context.ts";
 import { createHomeCheck } from "./home-check.ts";
 import { createIdentity } from "./identity.ts";
@@ -48,7 +48,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
       config.profiles,
       preload,
       (model) => cacheWindowMs(context.settings, model),
-      (window) => contextCapPercent(context.settings, window),
+      (model) => contextCap(context.settings, model),
     );
   const jobs = (preload: readonly string[]) =>
     createJobs(inputs.workerRole, inputs.home, inputs.vault, config.profiles, preload);

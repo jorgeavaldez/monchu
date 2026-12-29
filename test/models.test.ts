@@ -3,13 +3,14 @@ import {
   getSupportedThinkingLevels,
   type OAuthCredential,
 } from "@earendil-works/pi-ai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmod, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { defaultConfig, loadConfig } from "../src/core/config.ts";
+import { defaultConfig, loadConfig, resolveSettings } from "../src/core/config.ts";
 import { configuredRoles, openModels } from "../src/core/models/index.ts";
 import { LOGIN_PROVIDERS } from "../src/ui/commands.ts";
 import { cleanup, fauxRole, setup } from "./support.ts";
@@ -398,6 +399,38 @@ describe("Monchu models", () => {
       finish.resolve();
       await cancelled;
     }
+  });
+
+  it("runs each Codex model on its own default window, and opens its largest only when asked", async () => {
+    const value = await setup();
+    const windows = async (compactAt: Record<string, "max">) => {
+      const settings = resolveSettings({ compaction: { compactAt } });
+      const models = await openModels(
+        value.directory,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => settings,
+      );
+      return new Map(
+        models.getModels("openai-codex").map((model) => [model.id, model.contextWindow]),
+      );
+    };
+    const defaults = await windows({});
+    const catalog = openaiCodexProvider().getModels();
+    expect(defaults).toEqual(
+      new Map(
+        catalog
+          .filter((model) => defaults.has(model.id))
+          .map((model) => [model.id, model.contextWindow]),
+      ),
+    );
+    // Codex's model list gives every one of these the same maximum: a new model needs its own in codex.ts.
+    const ids = [...defaults.keys()];
+    expect(
+      await windows(Object.fromEntries(ids.map((id) => [`openai-codex/${id}`, "max" as const]))),
+    ).toEqual(new Map(ids.map((id) => [id, 872_000])));
   });
 
   it("merges concurrent provider logins from separate processes without losing entries or exposing partial JSON", async () => {

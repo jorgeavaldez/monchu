@@ -88,16 +88,6 @@ const lazyQuery: ClaudeQuery = (input) => {
   };
 };
 
-const oneMillion = new Set([
-  "claude-opus-5-6",
-  "claude-opus-5-5",
-  "claude-opus-5",
-  "claude-opus-4-8",
-  "claude-opus-4-7",
-  "claude-sonnet-5-6",
-  "claude-sonnet-5-5",
-  "claude-sonnet-5",
-]);
 /**
  * Claude Code declares Monchu's tools under its MCP prefix, while scripts, tool results and instructions name them
  * without it.
@@ -245,11 +235,12 @@ export function createClaudeCodeProvider(
     .getModels()
     .filter((model) => offered.test(model.id))
     .map((model) => {
-      const longContext =
-        oneMillion.has(model.id) ||
+      // Claude Code runs these two on 200k, and their 1M only on some plans or as extra usage.
+      const gated =
         (model.id === "claude-opus-4-6" &&
-          (config.plan === "max" || config.longContextExtraUsage)) ||
-        (model.id === "claude-sonnet-4-6" && config.longContextExtraUsage);
+          config.plan !== "max" &&
+          !config.longContextExtraUsage) ||
+        (model.id === "claude-sonnet-4-6" && !config.longContextExtraUsage);
       return {
         id: model.id,
         name: model.name,
@@ -264,7 +255,7 @@ export function createClaudeCodeProvider(
         provider: "claude-code",
         api: "claude-code",
         baseUrl: "",
-        contextWindow: longContext ? 1000000 : 200000,
+        contextWindow: gated ? 200000 : model.contextWindow,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       };
     });
