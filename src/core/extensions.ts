@@ -16,6 +16,7 @@ import { createJobs } from "./jobs.ts";
 import { loadMcpConfig } from "./mcp/config.ts";
 import { createMcpTools } from "./mcp/tools.ts";
 import { createCodemode } from "./tools/codemode.ts";
+import { createProviderTools } from "./tools/providers.ts";
 import { createImages } from "./tools/images.ts";
 import { createPiTools } from "./tools/pi-tools.ts";
 import { createRedaction, createSecrets } from "./secrets/tool.ts";
@@ -29,6 +30,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
   const context = createContext(inputs.home, config.settings, loaded.skills);
   const tools = createPiTools(context.settings, inputs.finders, inputs.vault);
   const codemode = createCodemode(context.settings.scriptModels);
+  const providers = createProviderTools(context.settings.scriptModels);
   const memory = createMemory(inputs.home);
   const identity = createIdentity(inputs.home, inputs.reportSkipped, inputs.observeBudget);
   // An mcp.json or mcp.local.json that isn't JSON must not keep the device from opening: no server loads.
@@ -68,13 +70,13 @@ export async function build(inputs: BuildInputs): Promise<Build> {
   const plugins = loaded.use({
     tools: new Set([
       ...own.flatMap((extension) => (extension.tools ?? []).map((tool) => tool.name)),
-      ...mcp.groups.flatMap((group) => group.tools.map((tool) => tool.name)),
+      ...[providers, ...mcp.groups].flatMap((group) => group.tools.map((tool) => tool.name)),
       ...RELOAD_TOOLS,
       "tool_search",
     ]),
     tasks: reservedTasks(own),
   });
-  const search = createToolSearch([...mcp.groups, ...plugins.groups]);
+  const search = createToolSearch([providers, ...mcp.groups, ...plugins.groups]);
   const jobsNow = jobs(search.preload);
   const extensions = [
     context.extension,

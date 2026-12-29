@@ -7,6 +7,7 @@ import {
 import type { Extension, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import type { Context } from "@earendil-works/chord/context";
+import { rank, requireAllowed } from "./script-models.ts";
 
 /** How long a script without its own `timeout_ms` may run, so a hung one can't hold a worker and its messages. */
 const SCRIPT_MS = 10 * 60_000;
@@ -21,12 +22,7 @@ const durable = createCodemodeExtension({ sandbox: new BoundedSandbox() });
 
 /** For the model, beside Durable's account of `models.*`. Never the list itself: a description must not change. */
 const PERMISSION =
-  "For classifiers and images, `models.getAvailableOfType` lists every model with a login, those you may call first, in the user's order of preference: take the first that fits. One marked `needsPermission: true` can charge the user, and calling it fails until `settings.scriptModels` in the home's config.json lists it (`provider/model` or `provider/*`). When only such a model fits, ask the user, naming it and its `cost` (dollars per million tokens; 0 can mean unknown), and list it only on their yes. That setting replaces the default, the classifiers a flat plan covers, so keep the entries it should still allow.";
-
-/** Where `allowed` (`settings.scriptModels`) first names the model, by itself or by its provider; -1 when it doesn't. */
-function rank(allowed: readonly string[], provider: string, id: string): number {
-  return allowed.findIndex((entry) => entry === `${provider}/${id}` || entry === `${provider}/*`);
-}
+  "For classifiers and images, `models.getAvailableOfType` lists every model with a login, those you may call first, in the user's order of preference: take the first that fits. One marked `needsPermission: true` can charge the user, and calling it fails until `settings.scriptModels` in the home's config.json lists it (`provider/model` or `provider/*`). When only such a model fits, ask the user, naming it and its `cost` (dollars per million tokens; 0 can mean unknown), and list it only on their yes. That setting replaces the default, the models a flat plan covers, so keep the entries it should still allow. `provider_models` lists the kinds `models` lacks, such as embeddings, speech and video, and more image models.";
 
 /** The models as a script's catalog calls see them: of the types it can spend on, those allowed first, the rest marked. */
 function scriptModels(models: Models, allowed: readonly string[]): Models {
@@ -83,10 +79,8 @@ function modelCall(tool: ToolRegistration, allowed: readonly string[]): ToolRegi
       const provider = field(model, "provider");
       const id = field(model, "id");
       // Without both, Durable refuses the call itself and says what a model looks like.
-      if (typeof provider === "string" && typeof id === "string" && rank(allowed, provider, id) < 0)
-        throw new Error(
-          `${provider}/${id} can charge the user, who hasn't allowed scripts to use it. Allowed (settings.scriptModels in config.json): ${allowed.join(", ") || "none"}. Use one of those, or ask the user to allow this one`,
-        );
+      if (typeof provider === "string" && typeof id === "string")
+        requireAllowed(allowed, provider, id);
       return tool.execute(args, api, context);
     },
   };

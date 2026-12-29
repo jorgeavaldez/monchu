@@ -351,6 +351,25 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
     expect((await call("codemode", paint)).isError).toBe(true);
   });
 
+  it("gives scripts the providers' other models, and sends nothing for one config.json doesn't list", async () => {
+    // Codex's list needs no network; a login does the rest.
+    expect(
+      await ok("codemode", {
+        code: `const { models } = await tools.provider_models({ provider: "openai-codex", kind: "image" });
+          return models.map((model) => [model.model, model.needsLogin, model.needsPermission]);`,
+      }),
+    ).toContain('[["openai-codex/gpt-image-2",true,true]]');
+    const refused = await call("codemode", {
+      code: `await tools.provider_call({ model: "openai-codex/gpt-image-2", body: { prompt: "a cat" } });`,
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("openai-codex/gpt-image-2 can charge the user");
+    const signedOut = await call("codemode", {
+      code: `await tools.provider_call({ model: "opencode-go/text-embedding-3-small", body: { input: "a" } });`,
+    });
+    expect(signedOut.text).toContain("opencode-go has no login");
+  });
+
   it("lists every provider's classifiers, and switches to the one picked", async () => {
     const listed = await monchu.root.command("classifier", "models");
     expect(listed).toContain("faux/classifier (in use)");

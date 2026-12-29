@@ -71,7 +71,7 @@ export type RunSettings = {
    */
   cacheWindowMinutes?: Record<string, number>;
   /**
-   * Classifier and image models codemode scripts may call, as `provider/modelId` or `provider/*`, preferred first.
+   * Models codemode scripts may call, whatever their kind, as `provider/modelId` or `provider/*`, preferred first.
    * By default those a flat plan covers (`PLAN_MODELS`): any other call can charge the user.
    */
   scriptModels?: string[];
