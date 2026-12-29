@@ -1,6 +1,12 @@
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, JsonObject } from "@earendil-works/pi-durable";
 import { parseAttachmentsNote } from "../api/attachments.ts";
+import {
+  parseJobNotice,
+  parseRootNotice,
+  parseWorkerNotice,
+  systemNoticeSummary,
+} from "../api/notices.ts";
 import { contextMarker } from "./transcript.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 
@@ -32,8 +38,36 @@ function text(content: JsonValue | undefined): string {
   return joined;
 }
 
-/** A queued inbox item by submission ID: input with its busy mode and text, or a passive write with its entry kind. */
-export type QueuedItem = { id: number; mode: "steer" | "followUp" | "write"; text: string };
+/**
+ * A queued inbox item by submission ID: input with its busy mode and text, or a passive write with its entry kind.
+ * `others` marks what a front's user didn't queue: what a stop leaves there, and writes.
+ */
+export type QueuedItem = {
+  id: number;
+  mode: "steer" | "followUp" | "write";
+  text: string;
+  others: boolean;
+};
+
+/** Who a queued notice is from, what it is when that isn't a plain report, and its text; `undefined` for a message. */
+export function queuedNotice(
+  content: string,
+): { from: string; what: string | undefined; text: string } | undefined {
+  const worker = parseWorkerNotice(content);
+  if (worker !== undefined)
+    return {
+      from: worker.name,
+      what: worker.status === "completed" ? undefined : worker.status,
+      text: worker.text,
+    };
+  const root = parseRootNotice(content);
+  if (root !== undefined) return { from: root.label, what: root.kind, text: root.text };
+  const job = parseJobNotice(content);
+  if (job !== undefined) return { from: job.name, what: job.header, text: job.text };
+  const system = systemNoticeSummary(content);
+  if (system !== undefined) return { from: "system", what: undefined, text: system };
+  return undefined;
+}
 
 /** Only fields the terminal displays; no casts from Durable's erased JSON documents. */
 export function presentation(view: ConversationView) {
@@ -82,10 +116,15 @@ export function presentation(view: ConversationView) {
     const item = object(value);
     if (typeof item?.id !== "number") throw new Error("Invalid inbox item in the Durable view");
     if (item.mode === "write")
-      return { id: item.id, mode: "write", text: scalar(object(item.entry)?.kind) };
+      return { id: item.id, mode: "write", text: scalar(object(item.entry)?.kind), others: true };
     if (item.mode !== "steer" && item.mode !== "followUp")
       throw new Error("Invalid inbox item in the Durable view");
-    return { id: item.id, mode: item.mode, text: text(item.content) };
+    return {
+      id: item.id,
+      mode: item.mode,
+      text: text(item.content),
+      others: item.onAbort === "keep",
+    };
   });
   const model = object(agent?.model);
   const thinkingLevel = agent?.thinkingLevel;

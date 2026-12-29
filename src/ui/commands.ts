@@ -172,6 +172,8 @@ export const helpText = (
       ? [
           "Esc interrupts a running front and puts your queued messages back in the editor. Shift-Enter inserts a newline.",
           "/keys lists the keys, /palette every action and command, /search finds a message in the feed on screen. The key bar expands every card and switches steer and follow-up.",
+          "Scroll up to stop and read: your place holds while more arrives, and ↓ goes back to the end.",
+          "What workers and jobs queue waits folded over the editor, after your own messages; a tap lists it.",
           "Attach with the attach button, paste or drop.",
         ]
       : [

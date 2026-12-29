@@ -150,6 +150,22 @@ export async function keepQueuedNotices(tx: Tx, roots: readonly ConversationId[]
         item.onAbort = "keep";
 }
 
+/**
+ * Keep the user's own queued messages in the order they were sent, ahead of the follow-ups others queued (reports,
+ * updates, job results), so the next turn is theirs however much waits.
+ */
+async function userFirst(tx: Tx, conversation: ConversationId): Promise<void> {
+  const { items } = await tx.doc(InboxDoc, conversation);
+  const own = (item: (typeof items)[number]) => item.mode !== "write" && item.onAbort !== "keep";
+  for (const [from, item] of items.entries()) {
+    if (!own(item)) continue;
+    const to = items.findIndex((each) =>
+      own(each) ? each.id > item.id : each.mode === "followUp",
+    );
+    if (to !== -1 && to < from) items.splice(to, 0, ...items.splice(from, 1));
+  }
+}
+
 /** Apply the configured front role from the next request, keeping the fields picked for this root only. */
 export async function applyFrontRole(
   tx: Tx,
@@ -364,7 +380,7 @@ export class Front implements RootClient {
   /**
    * Resolves on durable admission, never on the model answer. Retry with the same request ID. `whenBusy` decides
    * whether a message reaching a busy front steers its run or waits for it to finish, `onAbort` whether `abort` takes it
-   * back.
+   * back. What `abort` takes back is the user's own: it goes ahead of the follow-ups others queued.
    */
   async submit(
     message: string,
@@ -398,13 +414,20 @@ export class Front implements RootClient {
       attachments,
       attachments.length ? await this.imageInput(front) : undefined,
     );
-    const submission = await front.submit(
-      { type: "input", content: input.content, requestId, whenBusy, onAbort },
-      context,
-    );
+    const submission = await front.commit(async (tx) => {
+      const id = await front.admit(tx, {
+        type: "input",
+        content: input.content,
+        requestId,
+        whenBusy,
+        onAbort,
+      });
+      await userFirst(tx, front.id);
+      return id;
+    }, context);
     // Each in its own commit: one plugin's failure, which it reports, never undoes another's.
     for (const run of seen.admitted)
-      await front.commit((tx) => run(tx, submission.id), context).catch(() => {});
+      await front.commit((tx) => run(tx, submission), context).catch(() => {});
   }
 
   /** How the front's model takes images: its limits, and the image bytes its context holds now. */
@@ -721,8 +744,10 @@ export class Front implements RootClient {
       const index = inbox.items.findIndex((item) => item.id === id);
       const item = inbox.items[index];
       if (item === undefined || item.mode === "write") return false;
-      if (change.kind === "mode") item.mode = change.mode;
-      else if (change.kind === "delete") {
+      if (change.kind === "mode") {
+        item.mode = change.mode;
+        await userFirst(tx, conversation.id);
+      } else if (change.kind === "delete") {
         tx.settleSubmission(item.id, { status: "unanswered", reason: DELETED_FROM_QUEUE });
         inbox.items.splice(index, 1);
         await events?.change({ submission: item.id, text: undefined, messages: [] }, tx, front.id);

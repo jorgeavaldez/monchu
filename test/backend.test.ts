@@ -912,9 +912,11 @@ export default () => {
       await (await front(backend)).submit("one", "one", "followUp");
       await (await front(backend)).submit("two", "two", "steer");
       await waitFor(() => presentation(root.value).queue.length === 3);
-      expect(presentation(root.value).queue.slice(1)).toMatchObject([
-        { mode: "followUp", text: "one" },
-        { mode: "steer", text: "two" },
+      // The user's messages go ahead of the report queued before them.
+      expect(presentation(root.value).queue).toMatchObject([
+        { mode: "followUp", text: "one", others: false },
+        { mode: "steer", text: "two", others: false },
+        { mode: "followUp", others: true },
       ]);
 
       // Messages to a busy worker take the chosen mode too.
@@ -948,6 +950,51 @@ export default () => {
       expect(users).toEqual(["hold front"]);
       expect(presentation(root.value).queue).toEqual([]);
     } finally {
+      root.dispose();
+      await backend.close();
+    }
+  });
+
+  it("answers the user's messages, in their order, before a backlog of reports, and loses none of it", async () => {
+    const value = await setup();
+    const release = Promise.withResolvers<void>();
+    route(value.faux, async (request) => {
+      const text = textOf(lastMessage(request.messages));
+      if (text === "hold front") await release.promise;
+      return fauxAssistantMessage(`done ${text}`);
+    });
+    const { backend } = await openBackend(value);
+    const client = await front(backend);
+    const root = await client.viewState();
+    const queue = () => presentation(root.value).queue;
+    try {
+      await client.submit("hold front", "hold", "followUp");
+      await waitFor(() => presentation(root.value).busy);
+      const reports = ["a", "b", "c"].map((name) =>
+        noticeText({ name, status: "completed", text: `report ${name}` }),
+      );
+      for (const [at, report] of reports.entries())
+        await client.submit(report, `worker-report:${at + 1}`, "followUp", [], "keep");
+      await client.submit("first", "first", "followUp");
+      await client.submit("second", "second", "steer");
+      await client.submit("third", "third", "followUp");
+      await waitFor(() => queue().length === 6);
+      const second = queue().find((item) => item.text === "second");
+      if (second === undefined) throw new Error("The steered message left the queue");
+      // A steer keeps its place among the user's messages, and still does once made a follow-up.
+      expect(queue().map((item) => item.text)).toEqual(["first", "second", "third", ...reports]);
+      await client.editQueued(undefined, second.id, { kind: "mode", mode: "followUp" });
+      await waitFor(() => queue()[1]?.mode === "followUp");
+      expect(queue().map((item) => item.text)).toEqual(["first", "second", "third", ...reports]);
+      release.resolve();
+      await waitFor(() => queue().length === 0 && !presentation(root.value).busy);
+      const asked = root.value.entries.flatMap((entry) => {
+        const message = entry.model?.[0];
+        return message?.role === "user" ? [textOf(message)] : [];
+      });
+      expect(asked).toEqual(["hold front", "first", "second", "third", ...reports]);
+    } finally {
+      release.resolve();
       root.dispose();
       await backend.close();
     }
@@ -1115,7 +1162,7 @@ export default () => {
       await (await front(backend)).submit("one", "one", "followUp");
       await (await front(backend)).submit("two", "two", "followUp");
       await waitFor(() => queue().length === 3);
-      const [report, one, two] = queue();
+      const [one, two, report] = queue();
       if (report === undefined || one === undefined || two === undefined)
         throw new Error("Queue is missing items");
 
@@ -1131,16 +1178,16 @@ export default () => {
       await (
         await front(backend)
       ).editQueued(undefined, report.id, { kind: "text", text: "edited report" });
-      await waitFor(() => queue()[1]?.text === "one edited");
-      expect(parseWorkerNotice(queue()[0]?.text ?? "")).toEqual({
+      await waitFor(() => queue()[0]?.text === "one edited");
+      expect(parseWorkerNotice(queue()[2]?.text ?? "")).toEqual({
         name: "quick",
         status: "completed",
         text: "edited report",
       });
       expect(queue().map(({ id, mode }) => ({ id, mode }))).toEqual([
-        { id: report.id, mode: "followUp" },
         { id: one.id, mode: "followUp" },
         { id: two.id, mode: "steer" },
+        { id: report.id, mode: "followUp" },
       ]);
       expect(
         await (await front(backend)).editQueued(undefined, report.id, { kind: "delete" }),
@@ -1165,7 +1212,7 @@ export default () => {
         await (await front(backend)).editQueued("held", later.id, { kind: "mode", mode: "steer" });
         await waitFor(() => presentation(worker.value).queue[0]?.mode === "steer");
         expect(presentation(worker.value).queue).toEqual([
-          { id: later.id, mode: "steer", text: "sooner" },
+          { id: later.id, mode: "steer", text: "sooner", others: false },
         ]);
         await (await front(backend)).editQueued("held", later.id, { kind: "delete" });
         await waitFor(() => presentation(worker.value).queue.length === 0);

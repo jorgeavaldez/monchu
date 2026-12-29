@@ -1,12 +1,11 @@
 /** The page: who's working, the shown conversation, its queue, and the editor or whatever answer it waits for. */
 import { signal, useSignal } from "@preact/signals";
-import { systemNoticeSummary } from "../api/notices.ts";
-import { contextUsage, presentation, type QueuedItem } from "../ui/state.ts";
+import { contextUsage, presentation } from "../ui/state.ts";
 import { TopBar } from "./bar.tsx";
 import { ClientPanel, InstallOffer } from "./client.tsx";
 import { Editor } from "./editor.tsx";
-import { MODE } from "./keys.tsx";
 import { Close } from "./panel.tsx";
+import { Queue } from "./queue.tsx";
 import {
   entering,
   SecretAsks,
@@ -17,7 +16,6 @@ import {
   SecretStatus,
   viewed,
 } from "./secrets.tsx";
-import { SendingRows, sendingAny } from "./sending.tsx";
 import { run } from "./commands.ts";
 import {
   ask,
@@ -25,7 +23,6 @@ import {
   client,
   connection,
   linkError,
-  editing,
   filter,
   loginStatus,
   panel,
@@ -235,71 +232,6 @@ function Footer() {
         <LinkDot />
       </footer>
     </>
-  );
-}
-
-/**
- * One queued message. The terminal's Alt+Q panel, in place: a tap opens it in the editor, and its buttons switch its
- * mode or delete it. Writes and notices that aren't the user's words stay as they are.
- */
-function QueueRow({ item }: { item: QueuedItem }) {
-  const open = editing.value?.id === item.id;
-  const editable = item.mode !== "write" && systemNoticeSummary(item.text) === undefined;
-  const line = item.text.split("\n")[0] ?? "";
-  if (item.mode === "write") return <li class={item.mode}>write · {line}</li>;
-  const other = item.mode === "steer" ? "follow-up" : "steer";
-  return (
-    <li class={`${item.mode}${open ? " here" : ""}`}>
-      {editable ? (
-        <button
-          class="text"
-          aria-label={`edit: ${line}`}
-          disabled={editing.value !== undefined}
-          onClick={() => run("queue.open", item)}
-        >
-          {line}
-        </button>
-      ) : (
-        <span class="text">{line}</span>
-      )}
-      <button
-        class="icon"
-        aria-label={`${item.mode === "steer" ? "steer" : "follow-up"}, make it ${other}`}
-        title={`${item.mode === "steer" ? "steer" : "follow-up"} · tap for ${other}`}
-        onClick={() =>
-          run("queue.change", item.id, {
-            kind: "mode",
-            mode: item.mode === "steer" ? "followUp" : "steer",
-          })
-        }
-      >
-        {MODE[item.mode]}
-      </button>
-      <button
-        class="icon"
-        aria-label="delete it"
-        title="delete it (Del in the terminal's queue)"
-        disabled={open}
-        onClick={() => run("queue.change", item.id, { kind: "delete" })}
-      >
-        ✕
-      </button>
-    </li>
-  );
-}
-
-/** The queued messages, then the ones still on their way to the core. */
-function Queue() {
-  const state = view(shown.value)?.value;
-  const queue = state === undefined ? [] : presentation(state).queue;
-  if (queue.length === 0 && !sendingAny()) return null;
-  return (
-    <ul class="queue" aria-label="queued">
-      {queue.map((item) => (
-        <QueueRow key={item.id} item={item} />
-      ))}
-      <SendingRows />
-    </ul>
   );
 }
 

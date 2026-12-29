@@ -185,6 +185,8 @@ pre {
    laying the history out again. */
 .transcript {
   flex: 1;
+  /* What docks below never squeezes the conversation out. */
+  min-height: 20%;
   overflow-y: auto;
   padding: var(--s1);
   display: flex;
@@ -428,14 +430,45 @@ pre {
 .notice.warning {
   color: var(--red);
 }
+/* However much is queued, it scrolls in here and the conversation above keeps its place. */
 .queue {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 40%;
+  overflow: hidden;
+  border-top: 1px solid var(--line);
+}
+.queue ul {
+  min-height: 0;
   margin: 0;
   padding: 0;
+  overflow-y: auto;
   list-style: none;
+}
+/* The user's own messages keep their rows whatever the list under them takes. */
+.queue .own {
+  flex: none;
+  max-height: calc(3.5 * var(--tap));
+}
+.queue .fold {
+  flex: none;
+  min-height: var(--tap);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  border: none;
+}
+.queue .fold + ul {
   border-top: 1px solid var(--line);
+}
+.queue .out {
+  color: var(--muted);
 }
 .queue li {
   display: flex;
+  flex-wrap: wrap;
   min-height: var(--row);
   border-left: 3px solid var(--yellow);
   white-space: nowrap;
@@ -462,6 +495,12 @@ pre {
 }
 .queue span.text {
   align-self: center;
+}
+.queue .body {
+  flex-basis: 100%;
+  padding: 0 var(--s1) var(--s1);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 /* A message on its way: muted until the core has it, its files and ↑ in cells like a queued row's buttons. */
 .queue li.sending {

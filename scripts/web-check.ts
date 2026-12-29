@@ -23,6 +23,7 @@ import { gzipSync } from "node:zlib";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Server as MonchuServer } from "../src/api/contract.ts";
+import { noticeText } from "../src/api/notices.ts";
 import { attachSocket, socketPath } from "../src/server/socket.ts";
 import { encodePng } from "./png.ts";
 
@@ -3047,6 +3048,131 @@ async function journeys(
         return "Enter adds a line; / starts a command; send, the picker's close, steer, expand, queue edit, mode, delete and stop all by tap";
       } finally {
         touch.close();
+      }
+    },
+  );
+
+  await journey(
+    "backlog: however many reports wait, the conversation shows, holds the reader's place, and a message goes first",
+    async () => {
+      const attached = await attachSocket(socketPath(home), (error) =>
+        console.error(error.message),
+      );
+      if (attached === undefined) throw new Error("no server answers");
+      try {
+        // A root of its own, so its history isn't in the way of the journeys after it.
+        const back = text(await page("location.href"));
+        const id = await attached.client.createRoot("web-check-backlog");
+        const root = attached.client.root(id);
+        await browser("open", `${new URL(back).origin}/?root=${id}`);
+        await readyEditor();
+        const report = (at: number) =>
+          root.submit(
+            noticeText({
+              name: `crew-${at}`,
+              status: "completed",
+              text: `Backlog report ${at} is in.\n\n${`Its line ${at} has the details. `.repeat(20)}`,
+            }),
+            `worker-report:${900_000 + at}`,
+            "followUp",
+            [],
+            "keep",
+          );
+        await browser("fill", "textarea", `long haul ${"z".repeat(6000)}`);
+        await browser("press", "Enter");
+        await browser("wait", ".live");
+        for (let at = 0; at < 40; at++) await report(at);
+        const fold = `document.querySelector(".queue .fold")`;
+        await browser("wait", "--fn", `${fold}?.textContent.includes("40 waiting")`);
+        const box = async () => {
+          const value = await page(
+            `(() => { const main = document.querySelector(".transcript"); return { top: main.scrollTop, height: main.clientHeight, page: document.documentElement.scrollHeight - innerHeight, shown: innerHeight }; })()`,
+          );
+          if (!isData(value)) throw new Error("no layout read");
+          return {
+            top: number(value.top) ?? 0,
+            height: number(value.height) ?? 0,
+            page: number(value.page) ?? 0,
+            shown: number(value.shown) ?? 0,
+          };
+        };
+        const folded = await box();
+        check(
+          folded.height > folded.shown / 2 && folded.page <= 0,
+          `a backlog left the conversation ${folded.height} of ${folded.shown} px`,
+        );
+        await capture("backlog", home, origin);
+
+        // Reading back holds while more reports arrive.
+        await wheel(200, 300, -400);
+        const held = await box();
+        for (let at = 40; at < 45; at++) await report(at);
+        await browser("wait", "--fn", `${fold}?.textContent.includes("45 waiting")`);
+        const after = await box();
+        check(
+          after.top === held.top && after.height === held.height,
+          `reports moved the reader from ${held.top} to ${after.top}`,
+        );
+
+        // The list opens under a cap and scrolls; a row opens to its whole text and only then can be deleted.
+        await browser("click", ".queue .fold");
+        await browser("wait", ".queue .others li");
+        const listed = await box();
+        const scrolls = await page(
+          `(({ scrollHeight, clientHeight }) => scrollHeight > clientHeight + 100)(document.querySelector(".queue .others"))`,
+        );
+        check(
+          listed.height > listed.shown / 5 && listed.page <= 0 && scrolls === true,
+          `the open list left the conversation ${listed.height} px, scrolling: ${String(scrolls)}`,
+        );
+        check(
+          (await page(
+            `document.querySelector(".queue .others [aria-label='delete it']") === null`,
+          )) === true,
+          "a report can be deleted before it is read",
+        );
+        await tap(`document.querySelectorAll(".queue .others li .text")[2]`);
+        await browser(
+          "wait",
+          "--fn",
+          `document.querySelector(".queue .others .body")?.textContent.includes("Its line 2 has the details")`,
+        );
+        await capture("backlog-open", home, origin);
+        await tap(`document.querySelector(".queue .others [aria-label='delete it']")`);
+        await browser("wait", "--fn", `${fold}?.textContent.includes("44 waiting")`);
+
+        // The person's message is a whole row of its own, the list open or not, and the next turn once this one ends.
+        await browser("fill", "textarea", "me first");
+        await browser("press", "Enter");
+        await browser("wait", ".queue .own li .text");
+        const own = number(await page(`document.querySelector(".queue .own").clientHeight`)) ?? 0;
+        check(own >= 32, `the open list squeezed the person's message to ${own} px`);
+        await browser("click", ".queue .fold");
+        check(
+          (await page(`${fold}.textContent.includes("after yours")`)) === true,
+          "the waiting line doesn't say the person's message goes first",
+        );
+        await browser("click", "[aria-label=stop]");
+        await browser("wait", "--fn", `document.querySelector("textarea").value === "me first"`);
+        await browser("focus", "textarea");
+        await browser("press", "Enter");
+        await browser("wait", "--fn", `!document.querySelector(".queue")`);
+        const order = await page(
+          `(() => { const all = [...document.querySelectorAll(".transcript .user, .transcript .card.report")].map((each) => each.textContent); return { me: all.findIndex((each) => each.includes("me first")), last: all.findIndex((each) => each.includes("Backlog report 44")), kept: all.filter((each) => each.includes("Backlog report")).length }; })()`,
+        );
+        check(
+          isData(order) &&
+            order.kept === 44 &&
+            (number(order.me) ?? -1) >= 0 &&
+            (number(order.me) ?? 0) < (number(order.last) ?? 0),
+          `the person's message came after the backlog, or a report was lost: ${JSON.stringify(order)}`,
+        );
+        await browser("open", back);
+        await readyEditor();
+        await attached.client.archiveRoot(id, true);
+        return `45 reports left ${folded.height} of ${folded.shown} px to the conversation, held the reader's place, and a message went ahead of them`;
+      } finally {
+        await attached.close();
       }
     },
   );
