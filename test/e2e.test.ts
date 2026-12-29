@@ -362,6 +362,10 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
       code: `await tools.provider_call({ model: "opencode-go/text-embedding-3-small", body: { input: "a" } });`,
     });
     expect(signedOut.text).toContain("opencode-go has no login");
+    const batch = await call("codemode", {
+      code: `await tools.provider_batch_end({ provider: "openrouter", id: "b1", action: "cancel" });`,
+    });
+    expect(batch.text).toContain("openrouter has no login");
   });
 
   it("lists every provider's classifiers, and switches to the one picked", async () => {

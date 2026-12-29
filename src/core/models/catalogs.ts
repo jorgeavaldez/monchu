@@ -23,8 +23,26 @@ type ModelKind =
 type ModelEndpoint = {
   readonly name: string;
   readonly url: string;
-  /** `url`: the address names it. `none`: the endpoint serves one model and takes no name. */
-  readonly model?: "url" | "none";
+  /** `url`: the address names it. `none`: the endpoint serves one model and takes no name. `as`: its name there. */
+  readonly model?: "url" | "none" | { readonly as: string };
+  /** For an endpoint that takes many requests for the model at once and answers later: how its body holds them. */
+  readonly batch?: BatchShape;
+};
+
+/**
+ * - `openai`: `requests`, each with the `body` one request has. OpenRouter reads the fields before it first.
+ * - `xai`: a batch is made empty, then `batch_requests` are added to it, each naming its model.
+ * - `cloudflare`: `requests` are the bodies themselves; `{ request_id }` alone reads the results.
+ */
+export type BatchShape = "openai" | "xai" | "cloudflare";
+
+/** Where a provider keeps the batches it was given. */
+type Batches = {
+  readonly url: string;
+  /** What follows a batch's address to cancel it. */
+  readonly cancel: string;
+  /** Whether it deletes one when asked; else it does so itself, after about a month. */
+  readonly deletes: boolean;
 };
 
 export type ServedModel = {
@@ -44,6 +62,7 @@ export type Catalog = {
   readonly docs: string;
   /** Whether the list needs the login too. */
   readonly privateList?: boolean;
+  readonly batches?: Batches;
   /** The addresses the login may be sent to: every request goes under one of them. */
   bases(auth: AuthResult | undefined): string[];
   /** Headers beyond the bearer token, for a request of `conversation`. */
@@ -118,8 +137,21 @@ function opencodeEndpoints(id: string, api: string, base: string, path: string):
   }
 }
 
-const openCode = (list: string, base: string, docs: string): Catalog => ({
+/** The batch endpoint of `batches`, for a model that takes batches. */
+const batchEndpoint = (
+  batches: Batches,
+  batch: BatchShape,
+  model?: ModelEndpoint["model"],
+): ModelEndpoint => ({
+  name: "batches",
+  url: batches.url,
+  batch,
+  ...(model === undefined ? {} : { model }),
+});
+
+const openCode = (list: string, base: string, docs: string, batches?: Batches): Catalog => ({
   docs,
+  ...(batches === undefined ? {} : { batches }),
   bases: () => [base],
   // OpenCode asks each client for its name and one id per conversation.
   headers: (_auth, conversation) => ({
@@ -138,6 +170,12 @@ const openCode = (list: string, base: string, docs: string): Catalog => ({
             )
           : [],
       );
+      if (
+        batches !== undefined &&
+        isRecord(model.capabilities) &&
+        model.capabilities.batch === true
+      )
+        endpoints.push(batchEndpoint(batches, "openai"));
       return {
         id,
         name: text(model.name) || id,
@@ -167,9 +205,15 @@ const OPENROUTER_KINDS: readonly [output: string, kind: ModelKind][] = [
 
 const OPENROUTER = "https://openrouter.ai/api/v1";
 const OPENROUTER_ALPHA = "https://openrouter.ai/api/alpha";
+const OPENROUTER_BATCHES: Batches = {
+  url: `${OPENROUTER}/batches`,
+  cancel: "/cancel",
+  deletes: true,
+};
 
 const openRouter: Catalog = {
-  docs: "https://openrouter.ai/docs/llms.txt",
+  docs: "https://openrouter.ai/docs/llms.txt; batches: https://openrouter.ai/docs/batch-quickstart.md",
+  batches: OPENROUTER_BATCHES,
   bases: () => [OPENROUTER, OPENROUTER_ALPHA],
   list: async (get) =>
     records(await get(`${OPENROUTER}/models?output_modalities=all`), "data").map((model) => {
@@ -185,10 +229,13 @@ const openRouter: Catalog = {
         input: texts(input),
         output: outputs,
         price: model.pricing ?? null,
-        // A batch names its models inside an uploaded file, where nothing could check them; `completions` is legacy.
         endpoints: texts(model.endpoints).flatMap((path) => {
           const name = /^\/api\/(?:v1|alpha)\/(.+)$/.exec(path)?.[1];
-          return name === undefined || name === "batches" || name === "completions"
+          // A `:batch` entry is a model's batch price; the endpoint takes the model's own name.
+          if (name === "batches")
+            return [batchEndpoint(OPENROUTER_BATCHES, "openai", { as: id.replace(/:batch$/, "") })];
+          // `completions` is legacy.
+          return name === undefined || name === "completions"
             ? []
             : [{ name, url: `https://openrouter.ai${path}` }];
         }),
@@ -197,6 +244,7 @@ const openRouter: Catalog = {
 };
 
 const XAI = "https://api.x.ai/v1";
+const XAI_BATCHES: Batches = { url: `${XAI}/batches`, cancel: ":cancel", deletes: false };
 
 /** xAI's voice endpoints serve one model each, which its list may leave out. */
 const XAI_VOICE: readonly ServedModel[] = [
@@ -221,7 +269,8 @@ const XAI_VOICE: readonly ServedModel[] = [
 ];
 
 const xai: Catalog = {
-  docs: "https://docs.x.ai/developers/models.md",
+  docs: "https://docs.x.ai/developers/models.md; batches: https://docs.x.ai/developers/advanced-api-usage/batch-api.md",
+  batches: XAI_BATCHES,
   privateList: true,
   bases: () => [XAI],
   list: async (get) => {
@@ -247,7 +296,11 @@ const xai: Catalog = {
         price: Object.fromEntries(
           Object.entries(model).filter(([key]) => /price|pricing/.test(key)),
         ),
-        endpoints: paths.map((name) => ({ name, url: `${XAI}/${name}` })),
+        // Its list doesn't say which models take batches; one that doesn't refuses them.
+        endpoints: [
+          ...paths.map((name) => ({ name, url: `${XAI}/${name}` })),
+          batchEndpoint(XAI_BATCHES, "xai"),
+        ],
       };
     });
     return [...listed, ...XAI_VOICE.filter((voice) => !listed.some(({ id }) => id === voice.id))];
@@ -307,7 +360,21 @@ const cloudflare: Catalog = {
           input: [],
           output: task === "" ? [] : [task],
           price: properties.find((each) => each.property_id === "price")?.value ?? null,
-          endpoints: [{ name: "run", url: `${base}/run/${id}`, model: "url" }],
+          endpoints: [
+            { name: "run", url: `${base}/run/${id}`, model: "url" },
+            // The list leaves this out for BGE-M3, the model Cloudflare's batch docs use.
+            ...(id === "@cf/baai/bge-m3" ||
+            properties.some((each) => each.property_id === "async_queue" && each.value === "true")
+              ? [
+                  {
+                    name: "batches",
+                    url: `${base}/run/${id}?queueRequest=true`,
+                    model: "url" as const,
+                    batch: "cloudflare" as const,
+                  },
+                ]
+              : []),
+          ],
         };
       }),
       ...sold.flatMap((model): ServedModel[] => {
@@ -378,7 +445,8 @@ export const CATALOGS: Readonly<Record<string, Catalog>> = {
   opencode: openCode(
     "https://opencode.ai/zen/v1/models",
     "https://opencode.ai/inference",
-    "https://opencode.ai/v2/docs/console/models/",
+    "https://opencode.ai/v2/docs/console/models/; batches: https://opencode.ai/v2/docs/console/api/batches/",
+    { url: "https://opencode.ai/inference/v1/batches", cancel: "/cancel", deletes: true },
   ),
   openrouter: openRouter,
   xai,

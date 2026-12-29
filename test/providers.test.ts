@@ -53,6 +53,12 @@ const LISTS: Record<string, unknown> = {
         api: { transcriptions: { base_url: "https://opencode.ai/inference/openai/v1" } },
       },
       {
+        id: "claude-haiku-5-5",
+        type: "chat",
+        capabilities: { batch: true },
+        api: { messages: { base_url: "https://opencode.ai/inference/anthropic/v1" } },
+      },
+      {
         id: "gpt-live-1",
         type: "realtime",
         api: { live: { base_url: "https://opencode.ai/inference/openai/v1" } },
@@ -71,18 +77,24 @@ const LISTS: Record<string, unknown> = {
         name: "Eleven v4",
         architecture: { input_modalities: ["text"], output_modalities: ["speech"] },
         pricing: { prompt: "0.0001" },
-        endpoints: ["/api/v1/audio/speech", "/api/v1/batches"],
+        endpoints: ["/api/v1/audio/speech"],
       },
       {
         id: "cohere/rerank-5-pro",
         architecture: { input_modalities: ["text"], output_modalities: ["rerank"] },
         endpoints: ["/api/v1/rerank"],
       },
+      {
+        id: "anthropic/claude-opus-5.6:batch",
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+        endpoints: ["/api/v1/batches"],
+      },
     ],
   },
 };
 
 Object.assign(LISTS, {
+  "/v1/models": { data: [{ id: "grok-4.7" }] },
   "/client/v4/accounts/account/ai/models/search": {
     result: [{ name: "@cf/baai/bge-m3", task: { name: "Text Embeddings" } }],
   },
@@ -100,6 +112,7 @@ type Sent = { method: string; url: string; headers: IncomingHttpHeaders; body: B
 async function providers(
   allowed: string[],
   answer: (path: string) => { type: string; body: string | Buffer; status?: number },
+  logins: string[] = [],
 ) {
   const sent: Sent[] = [];
   const server = createServer((request, response) => {
@@ -111,7 +124,7 @@ async function providers(
       if (list === undefined)
         sent.push({
           method: request.method ?? "",
-          url: `${String(request.headers["x-host"])}${path}`,
+          url: `${String(request.headers["x-host"])}${request.url ?? ""}`,
           headers: request.headers,
           body: Buffer.concat(chunks),
         });
@@ -139,7 +152,7 @@ async function providers(
 
   const value = await setup();
   const models = await openModels(value.directory, value.faux.provider);
-  for (const id of ["opencode-go", "opencode", "openrouter", "cloudflare-workers-ai"])
+  for (const id of ["opencode-go", "opencode", "openrouter", "cloudflare-workers-ai", ...logins])
     await models.login(id, "api_key", {
       prompt: async (prompt) => (prompt.type === "secret" ? KEY : "account"),
       notify: () => {},
@@ -351,6 +364,132 @@ describe("provider tools", () => {
       expect(await readFile(join(test.directory, "taken-2.mp3"), "utf8")).toBe("ID3 new");
       const streamed = /"([^"]+\.sse)"/.exec(text)?.[1];
       expect(await readFile(streamed ?? "", "utf8")).toBe("data: chunk\n\n");
+    } finally {
+      await test.close();
+    }
+  });
+
+  it("send a batch for the one allowed model, in each provider's own shape, and cancel it", async () => {
+    const allowed = [
+      "opencode/claude-haiku-5-5",
+      "openrouter/anthropic/claude-opus-5.6:batch",
+      "xai/grok-4.7",
+      "cloudflare-workers-ai/@cf/baai/bge-m3",
+    ];
+    const test = await providers(
+      allowed,
+      (path) =>
+        json(
+          path.endsWith("/batches") && !path.startsWith("/v1/")
+            ? { id: "b1", status: "validating" }
+            : { batch_id: "b 2" },
+        ),
+      ["xai"],
+    );
+    try {
+      await writeFile(
+        join(test.directory, "requests.jsonl"),
+        '{"custom_id":"a","body":{"max_tokens":5,"messages":[]}}\n\n{"custom_id":"b","body":{"messages":[]}}\n',
+      );
+      const { text, isError } = await test.run(`
+        const zen = await tools.provider_call({
+          model: "opencode/claude-haiku-5-5", endpoint: "batches",
+          body: { requests: { $jsonl: "requests.jsonl" }, endpoint: "/v1/messages" },
+        });
+        await tools.provider_call({
+          model: "openrouter/anthropic/claude-opus-5.6:batch",
+          body: { requests: [{ custom_id: "a", body: { input: "hi" } }], endpoint: "/v1/responses" },
+        });
+        const grok = await tools.provider_call({
+          model: "xai/grok-4.7", endpoint: "batches",
+          body: { batch_requests: [{ batch_request_id: "a", batch_request: { responses: { input: "hi" } } }] },
+        });
+        await tools.provider_call({
+          model: "cloudflare-workers-ai/@cf/baai/bge-m3", endpoint: "batches", body: { requests: [{ text: "a" }] },
+        });
+        await tools.provider_call({
+          model: "cloudflare-workers-ai/@cf/baai/bge-m3", endpoint: "batches", body: { request_id: "r1" },
+        });
+        await tools.provider_batch_end({ provider: "opencode", id: zen.id, action: "cancel" });
+        await tools.provider_batch_end({ provider: "openrouter", id: "b1", action: "delete" });
+        await tools.provider_batch_end({ provider: "xai", id: grok.batch_id, action: "cancel" });
+        return [zen.id, grok.batch_id];`);
+      expect(isError, text).toBe(false);
+      expect(text).toContain('["b1","b 2"]');
+      const requests =
+        '[{"custom_id":"a","body":{"max_tokens":5,"messages":[]}},{"custom_id":"b","body":{"messages":[]}}]';
+      const grok =
+        '{"batch_requests":[{"batch_request_id":"a","batch_request":{"responses":{"input":"hi","model":"grok-4.7"}}}]}';
+      const queue = "api.cloudflare.com/client/v4/accounts/account/ai/run/@cf/baai/bge-m3";
+      expect(test.sent.map(({ method, url, body }) => `${method} ${url} ${String(body)}`)).toEqual([
+        // The requests come last: OpenRouter refuses a body with a field after them.
+        `POST opencode.ai/inference/v1/batches {"model":"claude-haiku-5-5","endpoint":"/v1/messages","requests":${requests}}`,
+        // A batch names the model itself, not its batch price.
+        `POST openrouter.ai/api/v1/batches {"model":"anthropic/claude-opus-5.6","endpoint":"/v1/responses","requests":[{"custom_id":"a","body":{"input":"hi"}}]}`,
+        `POST api.x.ai/v1/batches {"name":"monchu"}`,
+        `POST api.x.ai/v1/batches/b%202/requests ${grok}`,
+        `POST ${queue}?queueRequest=true {"requests":[{"text":"a"}]}`,
+        `POST ${queue}?queueRequest=true {"request_id":"r1"}`,
+        `POST opencode.ai/inference/v1/batches/b1/cancel `,
+        `DELETE openrouter.ai/api/v1/batches/b1 `,
+        `POST api.x.ai/v1/batches/b%202:cancel `,
+      ]);
+    } finally {
+      await test.close();
+    }
+  });
+
+  it("send no batch with a request for another model or a provider's own tool in it", async () => {
+    const test = await providers(
+      ["openrouter/*", "xai/*", "cloudflare-workers-ai/*"],
+      () => json({}),
+      ["xai"],
+    );
+    try {
+      const other = `{ model: "openai/gpt-6.3-astra", input: "hi" }`;
+      const batches = {
+        "openrouter/anthropic/claude-opus-5.6:batch": [
+          `{ requests: [{ custom_id: "a", body: { input: "hi" } }, { custom_id: "b", body: ${other} }] }`,
+          `{ requests: [{ custom_id: "a", body: { tools: [{ type: "web_search" }] } }] }`,
+          `{ requests: { $jsonl: "other.jsonl" } }`,
+          `{ model: "openai/gpt-6.3-astra", requests: [{ custom_id: "a", body: {} }] }`,
+        ],
+        "xai/grok-4.7": [`{ batch_requests: [{ batch_request: { responses: ${other} } }] }`],
+        "cloudflare-workers-ai/@cf/baai/bge-m3": [`{ requests: [${other}] }`],
+      };
+      await writeFile(
+        join(test.directory, "other.jsonl"),
+        '{"custom_id":"a","body":{"model":"openai/gpt-6.3-astra"}}',
+      );
+      const send = (model: string, body: string) =>
+        test.run(
+          `await tools.provider_call({ model: "${model}", endpoint: "batches", body: ${body} });`,
+        );
+      for (const [model, bodies] of Object.entries(batches))
+        for (const body of bodies) {
+          const smuggled = await send(model, body);
+          expect(smuggled.isError).toBe(true);
+          expect(smuggled.text).toContain(`the call runs ${model} alone`);
+        }
+      for (const [body, said] of [
+        [`{ input: { uri: "gs://mine/requests" }, requests: [{ body: {} }] }`, "Leave input out"],
+        [`{ input_file_id: "f1", requests: [{ body: {} }] }`, "Leave input_file_id out"],
+        [`{ requests: [] }`, "a list of requests"],
+        [`{ requests: [{ custom_id: "a" }] }`, "body.requests[0] is not a request"],
+      ] as const)
+        expect((await send("openrouter/anthropic/claude-opus-5.6:batch", body)).text).toContain(
+          said,
+        );
+      const stored = `{ input_file_id: "f1", batch_requests: [{ batch_request: { responses: { input: "hi" } } }] }`;
+      expect((await send("xai/grok-4.7", stored)).text).toContain("Leave input_file_id out");
+      expect(
+        (
+          await test.run(
+            `await tools.provider_batch_end({ provider: "xai", id: "b1", action: "delete" });`,
+          )
+        ).text,
+      ).toContain("xai can't delete a batch");
+      expect(test.sent).toEqual([]);
     } finally {
       await test.close();
     }

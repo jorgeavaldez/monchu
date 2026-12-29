@@ -19,7 +19,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Type } from "typebox";
-import { CATALOGS, type Catalog, type ServedModel } from "../models/catalogs.ts";
+import { type BatchShape, CATALOGS, type Catalog, type ServedModel } from "../models/catalogs.ts";
 import { rank, requireAllowed } from "./script-models.ts";
 import type { ToolGroup } from "./tool-search.ts";
 
@@ -150,11 +150,21 @@ async function withoutMedia(
   return Object.fromEntries(entries);
 }
 
-/** The body with each `{ "$file": path }` as the file's base64, and `{ "$dataUrl": path }` as its data URL. */
+/**
+ * The body with each `{ "$file": path }` as the file's base64, `{ "$dataUrl": path }` as its data URL, and
+ * `{ "$jsonl": path }` as the list of its lines, so a large batch stays out of the script and the store.
+ */
 async function withFiles(value: JsonValue, at: (path: string) => string): Promise<JsonValue> {
   if (Array.isArray(value)) return Promise.all(value.map((item) => withFiles(item, at)));
   if (typeof value !== "object" || value === null) return value;
   const [[key, path] = ["", null], ...rest] = Object.entries(value);
+  if (rest.length === 0 && typeof path === "string" && key === "$jsonl")
+    return (await readFile(at(path), "utf8")).split("\n").flatMap((line, index) => {
+      if (line.trim() === "") return [];
+      const item = parse(line);
+      if (!isJsonValue(item)) throw new Error(`${path} line ${index + 1} is not JSON`);
+      return [item];
+    });
   if (rest.length === 0 && typeof path === "string" && (key === "$file" || key === "$dataUrl")) {
     const data = (await readFile(at(path))).toString("base64");
     return key === "$file" ? data : `data:${typeOf(path)};base64,${data}`;
@@ -193,6 +203,59 @@ function requireAlone(body: JsonValue, model: string): void {
     );
   // Cloudflare's envelope holds the model's own body.
   if (body.input !== undefined) requireAlone(body.input, model);
+}
+
+type JsonRecord = { readonly [key: string]: JsonValue };
+
+const isJsonRecord = (value: JsonValue | undefined): value is JsonRecord =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** What a batch may say beside its requests. */
+const BATCH_FIELDS: Readonly<Record<BatchShape, readonly string[]>> = {
+  openai: ["endpoint", "completion_window", "provider", "callback_url", "metadata"],
+  xai: ["name"],
+  cloudflare: [],
+};
+
+/**
+ * A batch's body as its provider takes it, every request in it checked to run `model` alone, as the user allowed that
+ * one only. `name` is the model's at the provider.
+ */
+function batchBody(shape: BatchShape, body: JsonRecord, model: string, name: string): JsonRecord {
+  const field = shape === "xai" ? "batch_requests" : "requests";
+  const { [field]: requests, ...rest } = body;
+  // Cloudflare's queue reads results with a request too; it runs nothing.
+  if (shape === "cloudflare" && requests === undefined && typeof rest.request_id === "string")
+    return { request_id: rest.request_id };
+  if (!Array.isArray(requests) || requests.length === 0)
+    throw new Error(`A batch needs body.${field}, a list of requests`);
+  requireAlone(rest, model);
+  // Anything else could name a file of requests kept at the provider, which nothing here could check.
+  const unknown = Object.keys(rest).find((key) => !BATCH_FIELDS[shape].includes(key));
+  if (unknown !== undefined)
+    throw new Error(
+      `Leave ${unknown} out of body: a batch takes ${[field, ...BATCH_FIELDS[shape]].join(", ")}`,
+    );
+  const checked = requests.map((request, index) => {
+    const wrong = () =>
+      new Error(`body.${field}[${index}] is not a request as ${model.split("/")[0]} takes it`);
+    if (!isJsonRecord(request)) throw wrong();
+    requireAlone(request, model);
+    if (shape === "cloudflare") return request;
+    if (shape === "openai") {
+      if (!isJsonRecord(request.body)) throw wrong();
+      requireAlone(request.body, model);
+      return request;
+    }
+    // One entry, named for the endpoint that would take the request alone: { responses: { input } }.
+    const [entry, ...others] = isJsonRecord(request.batch_request)
+      ? Object.entries(request.batch_request)
+      : [];
+    if (entry === undefined || others.length > 0 || !isJsonRecord(entry[1])) throw wrong();
+    requireAlone(entry[1], model);
+    return { ...request, batch_request: { [entry[0]]: { ...entry[1], model: name } } };
+  });
+  return { ...(shape === "openai" ? { model: name } : {}), ...rest, [field]: checked };
 }
 
 async function* chunks(body: ReadableStream<Uint8Array>) {
@@ -297,6 +360,32 @@ export function createProviderTools(
     return models;
   }
 
+  /** An xAI batch: made under a name, then given its requests, which start running as they arrive. */
+  async function submitToXai(
+    connection: Awaited<ReturnType<typeof connect>>,
+    url: string,
+    { batch_requests, ...made }: JsonRecord,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const post = (to: string, body: JsonRecord) =>
+      request(connection, to, { method: "POST", body: JSON.stringify(body), signal });
+    const batch: unknown = await (await post(url, { name: "monchu", ...made })).json();
+    const id =
+      typeof batch === "object" && batch !== null && "batch_id" in batch ? batch.batch_id : "";
+    if (typeof id !== "string" || id === "") throw new Error("xAI made no batch");
+    const at = `${url}/${encodeURIComponent(id)}`;
+    try {
+      await post(`${at}/requests`, { batch_requests: batch_requests ?? [] });
+    } catch (error) {
+      // Some may run already: whoever asked needs the batch to look, or to cancel it.
+      throw new Error(`Batch ${id}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      });
+    }
+    // Its state is a provider_get away; reading it here could fail, and lose the id of a batch that runs.
+    return Response.json({ batch_id: id });
+  }
+
   /** What a script gets of a reply: JSON or text as it is, media and very long JSON as files. */
   async function reply(response: Response, save: string | undefined): Promise<JsonValue> {
     const stated = (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "";
@@ -388,7 +477,7 @@ export function createProviderTools(
 
   const call = defineTool({
     name: "provider_call",
-    description: `Run one model of \`provider_models\`: a POST to its endpoint with the provider's own request fields (see its docs), such as { model: "opencode-go/text-embedding-3-small", body: { input: ["a", "b"] } }. ${PRICE_NOTE} Never put a model in \`body\`, or a tool the provider runs itself. In \`body\`, { "$file": path } becomes that file's base64 and { "$dataUrl": path } its data URL. \`files\` sends a multipart form with \`body\` as its other fields, \`upload\` a file as the raw request. Resolves to the JSON or text reply; audio, images and video, in base64 too, are saved and come as { file, mimeType, bytes }, as does a reply past 8 MB or a streamed one, whole. A video is usually a job: poll it with \`provider_get\`. Failed calls aren't retried.`,
+    description: `Run one model of \`provider_models\`: a POST to its endpoint with the provider's own request fields (see its docs), such as { model: "opencode-go/text-embedding-3-small", body: { input: ["a", "b"] } }. ${PRICE_NOTE} Never put a model in \`body\`, or a tool the provider runs itself. In \`body\`, { "$file": path } becomes that file's base64 and { "$dataUrl": path } its data URL. \`files\` sends a multipart form with \`body\` as its other fields, \`upload\` a file as the raw request. Resolves to the JSON or text reply; audio, images and video, in base64 too, are saved and come as { file, mimeType, bytes }, as does a reply past 8 MB or a streamed one, whole. A video is usually a job: poll it with \`provider_get\`. A model with the endpoint "batches" takes many requests at once, usually cheaper, and answers within about a day: give \`body\` the provider's batch fields without the models, the requests inline or as { "$jsonl": path }, keep the batch's id, and read it later with \`provider_get\` (on Cloudflare, by calling again with only its request_id). Failed calls aren't retried.`,
     parameters: Type.Object({
       model: Type.String({ description: "<provider>/<id>" }),
       endpoint: Type.Optional(
@@ -436,17 +525,31 @@ export function createProviderTools(
         );
       const given = args.body ?? {};
       if (!isJsonValue(given)) throw new Error("body must be JSON");
-      requireAlone(given, args.model);
       const at = pathsOf(api);
+      const filled = await withFiles(given, at);
+      if (!isJsonRecord(filled)) throw new Error("body must be an object");
+      const name = typeof endpoint.model === "object" ? endpoint.model.as : id;
+      if (endpoint.batch !== undefined) {
+        if (args.upload !== undefined || args.files !== undefined)
+          throw new Error(
+            'A batch takes no files: put its requests in body, as { "$jsonl": path }',
+          );
+        const body = batchBody(endpoint.batch, filled, args.model, name);
+        const response =
+          endpoint.batch === "xai"
+            ? await submitToXai(connection, endpoint.url, body, signal)
+            : await request(
+                connection,
+                endpoint.url,
+                { method: "POST", body: JSON.stringify(body), signal },
+                String(api.conversationId),
+              );
+        return result(await reply(response, args.save === undefined ? undefined : at(args.save)));
+      }
+      requireAlone(filled, args.model);
       const fields = {
-        ...(endpoint.model === undefined ? { model: id } : {}),
-        ...Object.fromEntries(
-          await Promise.all(
-            Object.entries(given).map(
-              async ([name, value]) => [name, await withFiles(value, at)] as const,
-            ),
-          ),
-        ),
+        ...(endpoint.model === "url" || endpoint.model === "none" ? {} : { model: name }),
+        ...filled,
       };
       let body: BodyInit = JSON.stringify(fields);
       if (args.upload !== undefined) {
@@ -499,11 +602,41 @@ export function createProviderTools(
     },
   });
 
+  const end = defineTool({
+    name: "provider_batch_end",
+    description:
+      "Cancel a running batch that `provider_call` started (what already ran is still charged, sometimes without its results, and the batch may finish anyway), or delete an ended one with its results from the provider. Only batches of your own work, or ones the user names. Not every provider can do both.",
+    parameters: Type.Object({
+      provider: Type.String(),
+      id: Type.String({ description: "The batch's id" }),
+      action: Type.Union([Type.Literal("cancel"), Type.Literal("delete")]),
+    }),
+    structuredOutputSchema: Type.Unknown(),
+    replay: "safe",
+    execute: async ({ provider, id, action }, api, context) => {
+      const signal = timeout(context, DEFAULT_SECONDS);
+      const connection = await connect(api.models, provider, signal);
+      if (connection.auth === undefined)
+        throw new Error(`${provider} has no login; the user can add one with /login`);
+      const { batches } = connection.catalog;
+      if (batches === undefined || (action === "delete" && !batches.deletes))
+        throw new Error(`${provider} can't ${action} a batch`);
+      const url = `${batches.url}/${encodeURIComponent(id)}`;
+      const response = await request(
+        connection,
+        action === "cancel" ? `${url}${batches.cancel}` : url,
+        { method: action === "cancel" ? "POST" : "DELETE", signal },
+        String(api.conversationId),
+      );
+      return result(await reply(response, undefined));
+    },
+  });
+
   return {
     name: "providers",
     summary:
-      "every model the user's providers serve, called with their logins: embeddings, reranking, speech, transcription, video, images, one-off chat",
-    tools: [list, call, get],
+      "every model the user's providers serve, called with their logins: embeddings, reranking, speech, transcription, video, images, one-off chat, and batches of requests",
+    tools: [list, call, get, end],
     codemode: true,
   };
 }
