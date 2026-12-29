@@ -19,7 +19,7 @@ monchu
 To update, type `/update` in Monchu (or `/update <version>` for a [tagged release](https://github.com/jorgeavaldez/monchu/releases)): it installs the release and restarts on it. With Monchu quit, `monchu update` does the same. `npm uninstall -g monchu` removes the command but keeps the home. [docs/setup.md](docs/setup.md#updating) also covers running your own checkout with `npm link`.
 
 1. Monchu creates its home at `~/.monchu`. Set `MONCHU_HOME` to use a different directory.
-2. Run `/login` and pick a provider. With Codex or Claude Code, Monchu uses its models; with OpenCode or OpenRouter (API keys), pick models with `/model` and Ctrl+S.
+2. Run `/login` and pick a provider. With Codex or Claude Code, Monchu uses its models; with OpenCode, OpenRouter or xAI, pick models with `/model` and Ctrl+S.
 3. For secrets, install [fnox](https://fnox.jdx.dev) (`mise use -g fnox`, or its own installer). Monchu makes its own fnox config and age key in `~/.monchu/secrets/` and never reads yours.
 4. Ask Monchu to use the `onboard` skill to learn about you from what's already on the machine.
 

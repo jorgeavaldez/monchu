@@ -25,7 +25,7 @@ import type { WhenBusy } from "../api/notices.ts";
 import { formatReports } from "../api/reports.ts";
 import type { HerdrAgent } from "./herdr-agent.ts";
 import { releaseNotices } from "../api/release.ts";
-import { commands, helpText, loginProviders, parseInput } from "../ui/commands.ts";
+import { commands, helpText, loginKey, loginProviders, parseInput } from "../ui/commands.ts";
 import { formatJobEvent, jobEventRoot } from "../ui/jobs.ts";
 import { activeRoots, parseRootsCommand, rootIds, rootLabel } from "../ui/roots.ts";
 import { formatRecord, logQuery } from "../ui/logs.ts";
@@ -633,18 +633,18 @@ export async function runTerminal(
         show();
         view.beginLogin(() => controller.abort());
         try {
-          const provider = await view.promptLogin(
+          const providers = loginProviders(backend.logins());
+          const picked = await view.promptLogin(
             {
               type: "select",
               message: "Choose provider:",
-              options: loginProviders(backend.logins()).map(({ id, label }) => ({ id, label })),
+              options: providers.map((entry) => ({ id: loginKey(entry), label: entry.label })),
             },
             controller.signal,
           );
-          const auth =
-            loginProviders(backend.logins()).find((entry) => entry.id === provider)?.auth ??
-            "oauth";
-          await backend.login(provider, auth, {
+          const entry = providers.find((each) => loginKey(each) === picked);
+          if (entry === undefined) throw new Error(`No login ${picked}`);
+          await backend.login(entry.id, entry.auth, {
             signal: controller.signal,
             prompt: (prompt) => view.promptLogin(prompt, controller.signal),
             notify: (event) => {
@@ -667,7 +667,7 @@ export async function runTerminal(
               }
             },
           });
-          view.notice(`logged in · ${provider}`);
+          view.notice(`logged in · ${entry.id}`);
           loggedIn = true;
         } catch {
           // Provider failures can include entered credentials. Never echo raw login errors.

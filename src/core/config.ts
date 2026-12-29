@@ -71,8 +71,8 @@ export type RunSettings = {
    */
   cacheWindowMinutes?: Record<string, number>;
   /**
-   * Classifier and image models codemode scripts may call, as `provider/modelId` or `provider/*`. None by default:
-   * such calls can charge the user.
+   * Classifier and image models codemode scripts may call, as `provider/modelId` or `provider/*`, preferred first.
+   * By default those a flat plan covers (`PLAN_MODELS`): any other call can charge the user.
    */
   scriptModels?: string[];
   httpIdleTimeoutMs?: number;
@@ -107,6 +107,12 @@ const DEFAULT_CACHE_WINDOWS: Record<string, number> = {
   openai: 30,
   "openai-codex": 30,
 };
+
+/**
+ * What scripts may call without the user listing it: providers sold as a flat plan, whose calls draw on its allowance.
+ * OpenCode Go refuses calls past its limits, unless "Use balance" is on there (Go Teams starts with it on).
+ */
+const PLAN_MODELS: readonly string[] = ["opencode-go/*"];
 
 /** What a context cap reads of a catalog model. */
 export type WindowModel = {
@@ -216,7 +222,7 @@ export function resolveSettings(settings: RunSettings) {
       maxRetries: settings.retry?.provider?.maxRetries,
       maxRetryDelayMs: settings.retry?.provider?.maxRetryDelayMs ?? 60000,
     },
-    scriptModels: settings.scriptModels ?? [],
+    scriptModels: settings.scriptModels ?? PLAN_MODELS,
     httpIdleTimeoutMs: settings.httpIdleTimeoutMs ?? 300000,
     shellPath: settings.shellPath,
     shellCommandPrefix: settings.shellCommandPrefix,

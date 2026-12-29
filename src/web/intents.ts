@@ -11,7 +11,7 @@ import type { JobControl, ModelPick, PinnedMessage, QueueChange } from "../api/c
 import { parseWorkerNotice, type WhenBusy } from "../api/notices.ts";
 import { randomId } from "../api/ids.ts";
 import { formatReports } from "../api/reports.ts";
-import { helpText, loginProviders, parseInput } from "../ui/commands.ts";
+import { helpText, loginKey, loginProviders, parseInput } from "../ui/commands.ts";
 import { formatRecord, logQuery } from "../ui/logs.ts";
 import { LOGIN_FAILED, loginHints } from "../ui/login.ts";
 import { parseRootsCommand, rootLabel, type RootsCommand } from "../ui/roots.ts";
@@ -326,13 +326,13 @@ async function runLogin(): Promise<void> {
     const providers = loginProviders(client().logins());
     const picked = await pick(
       "Choose provider:",
-      providers.map(({ id, label }) => ({ id, label })),
+      providers.map((entry) => ({ id: loginKey(entry), label: entry.label })),
     );
-    if (picked === undefined) return;
+    const entry = providers.find((each) => loginKey(each) === picked?.id);
+    if (entry === undefined) return;
     const starting = { message: "Starting…" };
     page.loginStatus.value = starting;
-    const auth = providers.find((entry) => entry.id === picked.id)?.auth ?? "oauth";
-    await client().login(picked.id, auth, {
+    await client().login(entry.id, entry.auth, {
       signal: controller.signal,
       // Closing a prompt cancels the login it asks for.
       prompt: (request) => {
@@ -345,7 +345,7 @@ async function runLogin(): Promise<void> {
       },
       notify: loginEvent,
     });
-    notice(`logged in · ${picked.id}`);
+    notice(`logged in · ${entry.id}`);
     loggedIn = true;
   } catch {
     // Provider failures can include entered credentials. Never echo raw login errors.

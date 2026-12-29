@@ -13,7 +13,7 @@ import {
   type MonchuConfig,
   type Settings,
 } from "../config.ts";
-import { OpenCodeGo, OpenCodeZen, OpenRouter } from "./api-key.ts";
+import { OpenCodeGo, OpenCodeZen, OpenRouter, XAI } from "./api-key.ts";
 import { createClaudeCodeProvider } from "./claude-code.ts";
 import type { ClaudeTools } from "../tools/tool-search.ts";
 import { Cloudflare } from "./cloudflare.ts";
@@ -55,6 +55,7 @@ export async function openModels(
   models.setProvider(OpenCodeGo);
   models.setProvider(OpenCodeZen);
   models.setProvider(OpenRouter);
+  models.setProvider(XAI);
   if (devProvider !== undefined)
     models.setProvider(
       devProvider.id === "openai-codex" ? createCodexProvider(devProvider, settings) : devProvider,

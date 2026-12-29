@@ -178,7 +178,8 @@ describe("codemode's models", () => {
           tool: "codemode",
           args: {
             code: `
-              const ids = async (type) => (await models.getAvailableOfType(type)).map((model) => model.id);
+              const ids = async (type) =>
+                (await models.getAvailableOfType(type)).map((model) => [model.id, model.needsPermission ?? false]);
               return [await ids("classifier"), await ids("image"), (await ids("chat")).length > 0];`,
           },
         },
@@ -191,12 +192,14 @@ describe("codemode's models", () => {
       const [classify, paint, internal, list] = await toolResults(root);
       expect(classify?.isError).toBe(true);
       expect(textOf(classify)).toContain(
-        "The user hasn't allowed scripts to use classifier-test/classifier-test. Allowed (settings.scriptModels in config.json): paint/small",
+        "classifier-test/classifier-test can charge the user, who hasn't allowed scripts to use it. Allowed (settings.scriptModels in config.json): paint/small",
       );
       expect(paint?.isError).toBe(true);
-      expect(textOf(paint)).toContain("hasn't allowed scripts to use paint/large");
+      expect(textOf(paint)).toContain("paint/large can charge the user");
       expect(internal?.isError).toBe(true);
-      expect(textOf(list)).toContain('[[],["small"],true]');
+      expect(textOf(list)).toContain(
+        '[[["classifier-test",true]],[["small",false],["large",true]],true]',
+      );
       expect(classifier.requests).toEqual([]);
       expect(prompts).toEqual([]);
     } finally {
@@ -211,7 +214,7 @@ describe("codemode's models", () => {
     await writePng(picture, 30, 20);
     const original = await readFile(picture);
     const prompts = painter(value.models, original.toString("base64"));
-    value.registry.install(createCodemode(["classifier-test/*", "paint/large"]));
+    value.registry.install(createCodemode(["classifier-test/*", "paint/large", "paint/*"]));
     route(
       value.faux,
       callTools({

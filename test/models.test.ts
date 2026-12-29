@@ -1,9 +1,15 @@
 import {
   createProvider,
   getSupportedThinkingLevels,
+  type AnyModel,
   type OAuthCredential,
 } from "@earendil-works/pi-ai";
+import { cloudflareWorkersAIProvider } from "@earendil-works/pi-ai/providers/cloudflare-workers-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { opencodeProvider } from "@earendil-works/pi-ai/providers/opencode";
+import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmod, readFile, readdir, stat, writeFile } from "node:fs/promises";
@@ -28,6 +34,7 @@ describe("Monchu models", () => {
       "opencode-go",
       "opencode",
       "openrouter",
+      "xai",
       "faux",
     ]);
     const config = await loadConfig(value.directory);
@@ -54,7 +61,7 @@ describe("Monchu models", () => {
     expect(fixed.warnings).toHaveLength(2);
     expect(fixed.warnings[0]).toContain("no configured model faux/opus (front); faux has");
     expect(fixed.warnings[1]).toContain(
-      "providers: openai-codex, cloudflare-workers-ai, claude-code, opencode-go, opencode, openrouter",
+      "providers: openai-codex, cloudflare-workers-ai, claude-code, opencode-go, opencode, openrouter, xai",
     );
     expect(await configuredRoles(models, config)).toEqual({ config, warnings: [] });
     // On reload a bad role keeps the running one instead.
@@ -156,7 +163,7 @@ describe("Monchu models", () => {
     );
   });
 
-  it.each(["opencode-go", "opencode", "openrouter"])(
+  it.each(["opencode-go", "opencode", "openrouter", "xai"])(
     "logs in to %s with an API key that only auth.json holds",
     async (provider) => {
       const value = await setup();
@@ -232,6 +239,27 @@ describe("Monchu models", () => {
       }
     },
   );
+
+  it("offers every model of the providers it adds from pi-ai, whatever its type", async () => {
+    const value = await setup();
+    const models = await openModels(value.directory);
+    const ids = (list: readonly AnyModel[]) => list.map((model) => `${model.type}:${model.id}`);
+    for (const source of [
+      cloudflareWorkersAIProvider(),
+      opencodeGoProvider(),
+      opencodeProvider(),
+      openrouterProvider(),
+      xaiProvider(),
+    ])
+      expect(ids(models.getAllModels(source.id))).toEqual(
+        ids(source.getAllModels?.() ?? source.getModels()),
+      );
+    // OpenCode Go's plan covers its classifiers, so scripts may call them unless the user lists others.
+    expect(models.getModelsOfType("classifier", "opencode-go").length).toBeGreaterThan(0);
+    const { scriptModels } = resolveSettings({});
+    expect(scriptModels).toEqual(["opencode-go/*"]);
+    expect(resolveSettings({ scriptModels: [] }).scriptModels).toEqual([]);
+  });
 
   it("resolves OpenCode and OpenRouter roles, and offers Jev as a classifier", async () => {
     const value = await setup();

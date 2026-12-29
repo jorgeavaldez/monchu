@@ -773,17 +773,27 @@ export default definePlugin((monchu) => {
       const [action = "", target, ...extra] = args.trim().split(/\s+/).filter(Boolean);
       if (action === "models") {
         const listed = await models.getAvailableOfType("classifier");
+        const ready = new Set(listed.map((each) => each.provider));
+        const locked = Map.groupBy(
+          models.getModelsOfType("classifier").filter((each) => !ready.has(each.provider)),
+          (each) => models.getProvider(each.provider)?.name ?? each.provider,
+        );
         ctx.ui.notify(
-          listed.length === 0
-            ? "classifier · no classifier model has a login · /login → Cloudflare Workers AI, OpenCode Zen or OpenRouter"
-            : [
-                "classifier · classifier models with a login:",
-                ...listed.map(
-                  (each) =>
-                    `${each.provider}/${each.id}${each.provider === model?.provider && each.id === model.id ? " (in use)" : ""}`,
-                ),
-                "/classifier use <provider>/<model> picks one",
-              ].join("\n"),
+          [
+            listed.length === 0
+              ? "classifier · no classifier model has a login"
+              : "classifier · classifier models with a login:",
+            ...listed.map(
+              (each) =>
+                `${each.provider}/${each.id}${each.provider === model?.provider && each.id === model.id ? " (in use)" : ""}`,
+            ),
+            ...(locked.size === 0
+              ? []
+              : [
+                  `after /login: ${[...locked].map(([name, each]) => `${name} (${each.length})`).join(", ")}`,
+                ]),
+            "/classifier use <provider>/<model> picks one",
+          ].join("\n"),
         );
         return;
       }
@@ -828,7 +838,7 @@ export default definePlugin((monchu) => {
           ? `${PAUSED}${on ? "" : " (it also needs its login or config)"}`
           : on
             ? `routing advice (classifier) on · ${using} · /classifier off pauses it`
-            : `routing advice (classifier) off · ${model === undefined ? "no classifier: /classifier models" : `needs /login for ${model.provider}`}`,
+            : `routing advice (classifier) off · ${model === undefined ? "no classifier: /classifier models" : `needs /login for ${model.provider}, or another from /classifier models`}`,
       );
     },
   });

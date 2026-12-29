@@ -329,7 +329,7 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
     };
     const refused = await call("codemode", paint);
     expect(refused.isError).toBe(true);
-    expect(refused.text).toContain("hasn't allowed scripts to use faux/painter");
+    expect(refused.text).toContain("faux/painter can charge the user");
 
     const path = join(monchu.home, "config.json");
     const before = await readFile(path, "utf8");
@@ -349,6 +349,24 @@ describe("Monchu end to end", { timeout: 120_000 }, () => {
     await writeFile(path, before);
     await ok("reload_extensions", {});
     expect((await call("codemode", paint)).isError).toBe(true);
+  });
+
+  it("lists every provider's classifiers, and switches to the one picked", async () => {
+    const listed = await monchu.root.command("classifier", "models");
+    expect(listed).toContain("faux/classifier (in use)");
+    expect(listed).toMatch(/after \/login: .*OpenCode Go \(\d+\)/);
+
+    const path = join(monchu.home, "config.json");
+    const before = await readFile(path, "utf8");
+    expect(await monchu.root.command("classifier", "use opencode-go/jev-1.16")).toBe(
+      "classifier · uses opencode-go/jev-1.16 on every device · needs its /login",
+    );
+    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+      plugins: { classifier: { provider: "opencode-go", modelId: "jev-1.16" } },
+    });
+    await monchu.root.command("classifier", "use faux/classifier");
+    await writeFile(path, before);
+    await ok("reload_extensions", {});
   });
 
   it("runs the bundled jj plugin's tools", async () => {

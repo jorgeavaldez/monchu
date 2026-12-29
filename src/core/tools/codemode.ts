@@ -21,19 +21,32 @@ const durable = createCodemodeExtension({ sandbox: new BoundedSandbox() });
 
 /** For the model, beside Durable's account of `models.*`. Never the list itself: a description must not change. */
 const PERMISSION =
-  "`models.classify` and `models.generateImages` can cost the user money, so they run only the models the user allowed: `settings.scriptModels` in the home's config.json, as `provider/model` or `provider/*`. For those two types `models.getAvailableOfType` lists only allowed models. When none fits, ask the user, naming the model and its `cost` (dollars per million tokens; 0 can mean unknown), and add it only on their yes.";
+  "For classifiers and images, `models.getAvailableOfType` lists every model with a login, those you may call first, in the user's order of preference: take the first that fits. One marked `needsPermission: true` can charge the user, and calling it fails until `settings.scriptModels` in the home's config.json lists it (`provider/model` or `provider/*`). When only such a model fits, ask the user, naming it and its `cost` (dollars per million tokens; 0 can mean unknown), and list it only on their yes. That setting replaces the default, the classifiers a flat plan covers, so keep the entries it should still allow.";
 
-/** Whether `allowed` (`settings.scriptModels`) names the model, by itself or by its provider. */
-function allows(allowed: readonly string[], provider: string, id: string): boolean {
-  return allowed.includes(`${provider}/${id}`) || allowed.includes(`${provider}/*`);
+/** Where `allowed` (`settings.scriptModels`) first names the model, by itself or by its provider; -1 when it doesn't. */
+function rank(allowed: readonly string[], provider: string, id: string): number {
+  return allowed.findIndex((entry) => entry === `${provider}/${id}` || entry === `${provider}/*`);
 }
 
-/** The models as a script's catalog calls see them: of the types it can spend on, only those allowed are available. */
+/** The models as a script's catalog calls see them: of the types it can spend on, those allowed first, the rest marked. */
 function scriptModels(models: Models, allowed: readonly string[]): Models {
-  const getAvailableOfType: Models["getAvailableOfType"] = async (type, provider, options) =>
-    (await models.getAvailableOfType(type, provider, options)).filter(
-      (model) => type === "chat" || allows(allowed, model.provider, model.id),
-    );
+  const getAvailableOfType: Models["getAvailableOfType"] = async (type, provider, options) => {
+    const available = await models.getAvailableOfType(type, provider, options);
+    if (type === "chat") return available;
+    const ranked = available.map((model) => ({
+      model,
+      at: rank(allowed, model.provider, model.id),
+    }));
+    return [
+      ...ranked
+        .filter(({ at }) => at >= 0)
+        .toSorted((a, b) => a.at - b.at)
+        .map(({ model }) => model),
+      ...ranked
+        .filter(({ at }) => at < 0)
+        .map(({ model }) => Object.assign({}, model, { needsPermission: true })),
+    ];
+  };
   return new Proxy(models, {
     get: (target, key) => {
       if (key === "getAvailableOfType") return getAvailableOfType;
@@ -70,9 +83,9 @@ function modelCall(tool: ToolRegistration, allowed: readonly string[]): ToolRegi
       const provider = field(model, "provider");
       const id = field(model, "id");
       // Without both, Durable refuses the call itself and says what a model looks like.
-      if (typeof provider === "string" && typeof id === "string" && !allows(allowed, provider, id))
+      if (typeof provider === "string" && typeof id === "string" && rank(allowed, provider, id) < 0)
         throw new Error(
-          `The user hasn't allowed scripts to use ${provider}/${id}. Allowed (settings.scriptModels in config.json): ${allowed.join(", ") || "none"}. Use one of those, or ask the user to allow this one`,
+          `${provider}/${id} can charge the user, who hasn't allowed scripts to use it. Allowed (settings.scriptModels in config.json): ${allowed.join(", ") || "none"}. Use one of those, or ask the user to allow this one`,
         );
       return tool.execute(args, api, context);
     },

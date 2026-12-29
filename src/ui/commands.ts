@@ -93,7 +93,7 @@ export const commands: Record<
   "/cd": { usage: "<path>", help: "change the shown conversation's directory (while idle)" },
   "/login": {
     usage: "",
-    help: "sign in to a model provider: Codex, Claude Code, Cloudflare, OpenCode, OpenRouter, plugins'",
+    help: "sign in to a model provider: Codex, Claude Code, Cloudflare, OpenCode, OpenRouter, xAI, plugins'",
   },
   "/mcp": {
     usage: "[login|logout|enable|disable|reconnect] [server]",
@@ -115,7 +115,7 @@ export const commands: Record<
   "/quit": { usage: "", help: "save and close", terminal: true },
 };
 
-/** Providers /login offers, in menu order, in every client, with the login each takes. */
+/** The logins /login offers, in menu order, in every client: a provider that takes two has an entry for each. */
 export const LOGIN_PROVIDERS: readonly { id: string; label: string; auth: "oauth" | "api_key" }[] =
   [
     { id: "openai-codex", label: "OpenAI Codex (ChatGPT subscription)", auth: "oauth" },
@@ -124,7 +124,13 @@ export const LOGIN_PROVIDERS: readonly { id: string; label: string; auth: "oauth
     { id: "opencode-go", label: "OpenCode Go (API key)", auth: "api_key" },
     { id: "opencode", label: "OpenCode Zen (API key)", auth: "api_key" },
     { id: "openrouter", label: "OpenRouter (API key)", auth: "api_key" },
+    { id: "xai", label: "xAI (Grok or X subscription)", auth: "oauth" },
+    { id: "xai", label: "xAI (API key)", auth: "api_key" },
   ];
+
+/** A login's id in the menu, where a provider's id can stand twice. */
+export const loginKey = (entry: { id: string; auth: "oauth" | "api_key" }): string =>
+  `${entry.auth}:${entry.id}`;
 
 /** What /login offers: Monchu's providers, then those plugins added. */
 export function loginProviders(

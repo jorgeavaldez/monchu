@@ -223,7 +223,7 @@ export function createDevProvider(): Provider {
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 65536,
       },
-      // For codemode scripts, once `settings.scriptModels` allows it: any prompt gives one small picture.
+      // For codemode scripts, once `settings.scriptModels` lists it: any prompt gives one small picture.
       {
         type: "image",
         id: "painter",
