@@ -80,6 +80,11 @@ const LISTS: Record<string, unknown> = {
         endpoints: ["/api/v1/audio/speech"],
       },
       {
+        id: "google/gemma-4-31b-it",
+        architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+        endpoints: ["/api/v1/responses"],
+      },
+      {
         id: "cohere/rerank-5-pro",
         architecture: { input_modalities: ["text"], output_modalities: ["rerank"] },
         endpoints: ["/api/v1/rerank"],
@@ -101,6 +106,9 @@ Object.assign(LISTS, {
   "/client/v4/accounts/account/ai/models": {
     result: [
       { model_id: "@cf/baai/bge-m3", task: "Text Embeddings" },
+      { model_id: "assemblyai/universal-3.5-pro", task: "Automatic Speech Recognition" },
+      { model_id: "google/nano-banana-2", task: "Text-to-Image" },
+      { model_id: "google/gemini-3.8-flash", task: "Text Generation" },
       { model_id: "elevenlabs/eleven-v3", task: "Text-to-Speech", pricing: { "Per character": 1 } },
     ],
   },
@@ -256,7 +264,7 @@ describe("provider tools", () => {
           `await tools.provider_call({ model: "openrouter/cohere/rerank-5-pro", body: ${body} });`,
         );
         expect(smuggled.isError).toBe(true);
-        expect(smuggled.text).toContain("the call runs openrouter/cohere/rerank-5-pro alone");
+        expect(smuggled.text).toContain("the user allowed openrouter/cohere/rerank-5-pro alone");
       }
       const elsewhere = await test.run(
         `await tools.provider_get({ provider: "openrouter", url: "https://openrouter.ai/api/v1/../../evil" });`,
@@ -326,7 +334,7 @@ describe("provider tools", () => {
         return (await tools.provider_models({ provider: "cloudflare-workers-ai" })).models.map((m) => [m.model, m.kind]);`);
       expect(isError, text).toBe(false);
       expect(text).toContain(
-        '[["cloudflare-workers-ai/@cf/baai/bge-m3","embedding"],["cloudflare-workers-ai/elevenlabs/eleven-v3","speech"]]',
+        '[["cloudflare-workers-ai/@cf/baai/bge-m3","embedding"],["cloudflare-workers-ai/assemblyai/universal-3.5-pro","transcription"],["cloudflare-workers-ai/google/nano-banana-2","image"],["cloudflare-workers-ai/google/gemini-3.8-flash","chat"],["cloudflare-workers-ai/elevenlabs/eleven-v3","speech"]]',
       );
       const base = "api.cloudflare.com/client/v4/accounts/account/ai/run";
       expect(test.sent.map(({ url, body }) => `${url} ${String(body)}`)).toEqual([
@@ -453,8 +461,13 @@ describe("provider tools", () => {
           `{ requests: [{ custom_id: "a", body: { tools: [{ type: "web_search" }] } }] }`,
           `{ requests: { $jsonl: "other.jsonl" } }`,
           `{ model: "openai/gpt-6.3-astra", requests: [{ custom_id: "a", body: {} }] }`,
+          `{ requests: [{ custom_id: "a", body: { input: "hi", web_search_options: {} } }] }`,
+          `{ provider: { options: { azure: {} } }, requests: [{ custom_id: "a", body: { input: "hi" } }] }`,
         ],
-        "xai/grok-4.7": [`{ batch_requests: [{ batch_request: { responses: ${other} } }] }`],
+        "xai/grok-4.7": [
+          `{ batch_requests: [{ batch_request: { responses: { input: "hi", search_parameters: {} } } }] }`,
+          `{ batch_requests: [{ batch_request: { responses: ${other} } }] }`,
+        ],
         "cloudflare-workers-ai/@cf/baai/bge-m3": [`{ requests: [${other}] }`],
       };
       await writeFile(
@@ -469,13 +482,16 @@ describe("provider tools", () => {
         for (const body of bodies) {
           const smuggled = await send(model, body);
           expect(smuggled.isError).toBe(true);
-          expect(smuggled.text).toContain(`the call runs ${model} alone`);
+          expect(smuggled.text).toContain(
+            body.startsWith("{ model") ? "Leave model out" : `the user allowed ${model} alone`,
+          );
         }
       for (const [body, said] of [
         [`{ input: { uri: "gs://mine/requests" }, requests: [{ body: {} }] }`, "Leave input out"],
         [`{ input_file_id: "f1", requests: [{ body: {} }] }`, "Leave input_file_id out"],
         [`{ requests: [] }`, "a list of requests"],
         [`{ requests: [{ custom_id: "a" }] }`, "body.requests[0] is not a request"],
+        [`{ requests: [{ plugins: [], body: {} }] }`, "body.requests[0] is not a request"],
       ] as const)
         expect((await send("openrouter/anthropic/claude-opus-5.6:batch", body)).text).toContain(
           said,
@@ -490,6 +506,304 @@ describe("provider tools", () => {
         ).text,
       ).toContain("xai can't delete a batch");
       expect(test.sent).toEqual([]);
+    } finally {
+      await test.close();
+    }
+  });
+
+  it("send nothing that buys a service beside the allowed model, wherever the body says it", async () => {
+    const test = await providers(
+      ["xai/*", "opencode/*", "openrouter/*", "cloudflare-workers-ai/*"],
+      () => json({}),
+      ["xai"],
+    );
+    const refused: Record<string, readonly (readonly [body: string, named: string])[]> = {
+      "xai/grok-4.7": [
+        [`{ input: "hi", web_search_options: {} }`, "web_search_options"],
+        [`{ input: "hi", search_parameters: { mode: "on" } }`, "search_parameters"],
+        [`{ input: "hi", tools: [{ type: "web_search" }] }`, "every tool but functions"],
+        [
+          `{ input: "hi", tools: [{ name: "web", google_search: {} }] }`,
+          "every tool but functions",
+        ],
+        [`{ input: "hi", service_tier: "priority" }`, 'service_tier "priority"'],
+        [`{ input: "hi", speed: "fast" }`, 'speed "fast"'],
+        [`{ input: "hi", prompt: { id: "pmpt_1" } }`, "a stored prompt"],
+        [`{ contents: [], serviceTier: "priority" }`, 'serviceTier "priority"'],
+        [
+          `{ messages: [{ role: "user", content: [{ type: "text", text: "q", file: { file_id: "f" } }] }] }`,
+          "messages with a file",
+        ],
+        [`{ input: "hi", previous_response_id: "resp_1" }`, "previous_response_id"],
+        [`{ input: "hi", a_field_added_later: true }`, "a_field_added_later"],
+        // xAI searches an attached file, for a price.
+        [
+          `{ input: [{ role: "user", content: [{ type: "input_file", file_id: "f1" }] }] }`,
+          'input of type "input_file"',
+        ],
+        [
+          `{ input: [{ type: "additional_tools", tools: [{ type: "web_search" }] }] }`,
+          'input of type "additional_tools"',
+        ],
+        [
+          `{ messages: [{ role: "system", tools: [{ type: "web_search" }] }] }`,
+          "every tool but functions",
+        ],
+        [
+          `{ messages: [{ role: "user", content: [{ type: "tool_result", content: [{ type: "document" }] }] }] }`,
+          'messages of type "document"',
+        ],
+      ],
+      "openrouter/elevenlabs/eleven-v4": [
+        [
+          `{ input: "hi", provider: { options: { azure: { web_grounding: true } } } }`,
+          "provider.options",
+        ],
+        [`{ input: "hi", separate_tracks: true }`, "separate_tracks"],
+        [`{ content: [{ type: "document" }] }`, 'content of type "document"'],
+        [`{ prompt: "hi", extra: { search: true } }`, "extra but prompt_expansion_mode"],
+        [`{ input: "hi", provider: '{"options":{}}' }`, "provider as text"],
+        [
+          `{ input: "hi", provider: { only: ["openai/fast"] } }`,
+          "a host's variant in provider.only",
+        ],
+      ],
+      "opencode/gemini-nano-banana-3": [
+        [
+          `{ contents: [], tools: [{ functionDeclarations: [], googleSearch: {} }] }`,
+          "every tool but functions",
+        ],
+        [`{ contents: [], cachedContent: "cachedContents/1" }`, "cachedContent"],
+      ],
+      "cloudflare-workers-ai/assemblyai/universal-3.5-pro": [
+        [`{ input: { audio_url: "https://example.com/a.mp3", domain: "medical-v1" } }`, "domain"],
+      ],
+      "cloudflare-workers-ai/google/nano-banana-2": [
+        [`{ input: { prompt: "a cat", google_search: true } }`, "google_search"],
+        [`{ input: { prompt: "a cat", extra: { image_search: true } } }`, "extra.image_search"],
+      ],
+      "cloudflare-workers-ai/google/gemini-3.8-flash": [
+        [`{ input: { messages: [], web_search_options: {} } }`, "web_search_options"],
+        [
+          `{ input: { messages: [] }, options: { extraHeaders: { a: "b" } } }`,
+          "options but background, webhookUrl, webhookFormat",
+        ],
+      ],
+    };
+    try {
+      for (const [model, bodies] of Object.entries(refused))
+        for (const [body, named] of bodies) {
+          const { text, isError } = await test.run(
+            `await tools.provider_call({ model: "${model}", body: ${body} });`,
+          );
+          expect(isError, body).toBe(true);
+          expect(text).toContain(`Leave ${named}`);
+          expect(text).toContain(`the user allowed ${model} alone`);
+        }
+      const form = await test.run(
+        `await tools.provider_call({ model: "opencode/gpt-transcribe", body: { "keyterms[]": ["a"] }, files: { file: "a.mp3" } });`,
+      );
+      expect(form.text).toContain("Leave keyterms[] out of body");
+      const field = await test.run(
+        `await tools.provider_call({ model: "cloudflare-workers-ai/google/nano-banana-2", body: { prompt: "a cat" }, files: { google_search: "a.json" } });`,
+      );
+      expect(field.text).toContain("Leave google_search out of body");
+      // A file sent as the whole request isn't read, so it can't be one that asks for more.
+      const request = join(test.directory, "request.json");
+      await writeFile(request, JSON.stringify({ contents: [], tools: [{ google_search: {} }] }));
+      for (const model of [
+        "opencode/gemini-nano-banana-3",
+        "cloudflare-workers-ai/@cf/baai/bge-m3",
+      ]) {
+        const raw = await test.run(
+          `await tools.provider_call({ model: "${model}", upload: ${JSON.stringify(request)} });`,
+        );
+        expect(raw.text).toContain("upload sends an audio, image or video file alone");
+      }
+      expect(test.sent).toEqual([]);
+    } finally {
+      await test.close();
+    }
+  });
+
+  it("send what belongs to the model's own run as the script wrote it", async () => {
+    const test = await providers(
+      ["xai/*", "opencode/*", "openrouter/*", "cloudflare-workers-ai/*"],
+      () => json({}),
+      ["xai"],
+    );
+    // Data that only looks like a service: a function's schema, a call's arguments, a reply's shape.
+    const search = { type: "object", properties: { google_search: { type: "web_search" } } };
+    const wanted: (readonly [model: string, body: object])[] = [
+      [
+        "xai/grok-4.7",
+        {
+          instructions: "Be brief.",
+          input: [
+            {
+              role: "user",
+              content: [
+                { type: "input_text", text: "hi" },
+                { type: "input_image", image_url: "https://example.com/a.png" },
+              ],
+            },
+            { type: "reasoning", summary: [{ type: "summary_text", text: "hm" }] },
+            { type: "function_call", call_id: "c1", name: "look", arguments: "{}" },
+            { type: "function_call_output", call_id: "c1", output: "found" },
+          ],
+          tools: [{ type: "function", name: "look", parameters: search }],
+          tool_choice: "auto",
+          text: { format: { type: "json_schema", name: "reply", schema: search } },
+          reasoning: { effort: "low" },
+          max_output_tokens: 100,
+          service_tier: "default",
+          store: false,
+        },
+      ],
+      [
+        "opencode/claude-haiku-5-5",
+        {
+          max_tokens: 100,
+          system: [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral" } }],
+          messages: [
+            { role: "user", content: "hi" },
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "t1",
+                  name: "look",
+                  input: { type: "web_search", tools: [1] },
+                },
+              ],
+            },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "t1",
+                  content: [{ type: "text", text: "found" }],
+                },
+              ],
+            },
+          ],
+          tools: [
+            { name: "look", description: "Look", input_schema: search, input_examples: [{}] },
+          ],
+          thinking: { type: "enabled", budget_tokens: 50 },
+        },
+      ],
+      [
+        "opencode/gemini-nano-banana-3",
+        {
+          contents: [{ role: "user", parts: [{ text: "a cat" }] }],
+          tools: [{ functionDeclarations: [{ name: "look", parameters: search }] }],
+          generationConfig: { responseModalities: ["IMAGE"], imageConfig: { aspectRatio: "1:1" } },
+        },
+      ],
+      [
+        "openrouter/elevenlabs/eleven-v4",
+        { input: "hi", voice: "Rachel", speed: 1.1, provider: { sort: "price" } },
+      ],
+      [
+        "cloudflare-workers-ai/google/nano-banana-2",
+        {
+          input: { prompt: "a cat", aspect_ratio: "1:1", background: "auto", google_search: false },
+        },
+      ],
+      [
+        "cloudflare-workers-ai/google/gemini-3.8-flash",
+        { input: { messages: [{ role: "user", content: "hi" }] } },
+      ],
+    ];
+    wanted.push(
+      [
+        "opencode/gemini-nano-banana-3",
+        {
+          content: [
+            { type: "text", text: "a cat" },
+            {
+              type: "image_url",
+              image_url: { url: "https://example.com/a.png" },
+              role: "first_frame",
+            },
+          ],
+          resolution: "768P",
+          duration: 5,
+          ratio: "16:9",
+          extra: { prompt_expansion_mode: "disabled" },
+        },
+      ],
+      [
+        "opencode/gemini-nano-banana-3",
+        { input: { type: "text", text: "a cat" }, serviceTier: "flex" },
+      ],
+      [
+        "opencode/gemini-nano-banana-3",
+        { prompt: "a cat", area: "2K", disable_prompt_enhanced: true },
+      ],
+      [
+        "opencode/gemini-nano-banana-3",
+        {
+          input: {
+            type: "video",
+            uri: "https://example.com/a.mp4",
+            processing: { type: "static", fps: 1 },
+          },
+        },
+      ],
+      ["xai/grok-4.7", { prompt: "a cat", last_frame: { url: "https://example.com/b.png" } }],
+      [
+        "cloudflare-workers-ai/google/gemini-3.8-flash",
+        {
+          input: { messages: [{ role: "user", content: "hi" }] },
+          options: {
+            background: true,
+            webhookUrl: "https://example.com/hook",
+            webhookFormat: "raw",
+          },
+        },
+      ],
+    );
+    wanted.push([
+      "cloudflare-workers-ai/@cf/baai/bge-m3",
+      { text: ["a"], guided_json: { summary: { type: "string" }, search_query: search } },
+    ]);
+    try {
+      for (const [model, body] of wanted) {
+        const { text, isError } = await test.run(
+          `await tools.provider_call({ model: "${model}", body: ${JSON.stringify(body)} });`,
+        );
+        expect(isError, text).toBe(false);
+        expect(JSON.parse(String(test.sent.at(-1)?.body))).toMatchObject(body);
+      }
+      expect(test.sent).toHaveLength(wanted.length);
+      // What the account could turn on by itself is said to be off.
+      const plugins = [{ id: "web", enabled: false }];
+      for (const [tier, said] of [
+        ["", "default"],
+        [`, service_tier: "auto"`, "default"],
+        [`, service_tier: "flex"`, "flex"],
+      ]) {
+        await test.run(
+          `await tools.provider_call({ model: "openrouter/google/gemma-4-31b-it", body: { input: "hi"${tier} } });`,
+        );
+        expect(JSON.parse(String(test.sent.at(-1)?.body))).toEqual({
+          model: "google/gemma-4-31b-it",
+          input: "hi",
+          service_tier: said,
+          plugins,
+        });
+      }
+      const sound = join(test.directory, "a.mp3");
+      await writeFile(sound, "sound");
+      await test.run(
+        `await tools.provider_call({ model: "cloudflare-workers-ai/@cf/baai/bge-m3", upload: ${JSON.stringify(sound)} });`,
+      );
+      expect(String(test.sent.at(-1)?.body)).toBe("sound");
+      expect(test.sent.at(-1)?.headers["content-type"]).toBe("audio/mpeg");
     } finally {
       await test.close();
     }

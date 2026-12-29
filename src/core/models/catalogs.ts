@@ -4,6 +4,7 @@
  * and video, and some providers' images, have plain HTTP endpoints the same login reaches. Lists are the provider's,
  * read when asked, so a model it adds is here without a release.
  */
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { AuthResult } from "@earendil-works/pi-ai";
 
 type ModelKind =
@@ -25,6 +26,8 @@ type ModelEndpoint = {
   readonly url: string;
   /** `url`: the address names it. `none`: the endpoint serves one model and takes no name. `as`: its name there. */
   readonly model?: "url" | "none" | { readonly as: string };
+  /** Sent unless the body has its own: what the account's own settings could otherwise turn into a dearer request. */
+  readonly defaults?: { readonly [field: string]: JsonValue };
   /** For an endpoint that takes many requests for the model at once and answers later: how its body holds them. */
   readonly batch?: BatchShape;
 };
@@ -53,6 +56,8 @@ export type ServedModel = {
   readonly output: readonly string[];
   /** As the provider states it. */
   readonly price: unknown;
+  /** When it takes fields of its own, not a documented format's (`resold` if some buy a service beside it), or those in an envelope. */
+  readonly takes?: "enveloped" | "hosted" | "resold";
   /** Empty for a model with no endpoint a single request can use, such as realtime voice. */
   readonly endpoints: readonly ModelEndpoint[];
 };
@@ -211,6 +216,15 @@ const OPENROUTER_BATCHES: Batches = {
   deletes: true,
 };
 
+/**
+ * Without a tier, a request can go to a host's priority endpoint, and the account can have a default tier and web search
+ * on for every request. An account that forbids overriding its search keeps it on.
+ */
+const OPENROUTER_PLAIN = {
+  service_tier: "default",
+  plugins: [{ id: "web", enabled: false }],
+};
+
 const openRouter: Catalog = {
   docs: "https://openrouter.ai/docs/llms.txt; batches: https://openrouter.ai/docs/batch-quickstart.md",
   batches: OPENROUTER_BATCHES,
@@ -237,7 +251,15 @@ const openRouter: Catalog = {
           // `completions` is legacy.
           return name === undefined || name === "completions"
             ? []
-            : [{ name, url: `https://openrouter.ai${path}` }];
+            : [
+                {
+                  name,
+                  url: `https://openrouter.ai${path}`,
+                  ...(["responses", "chat/completions", "messages"].includes(name)
+                    ? { defaults: OPENROUTER_PLAIN }
+                    : {}),
+                },
+              ];
         }),
       };
     }),
@@ -360,6 +382,7 @@ const cloudflare: Catalog = {
           input: [],
           output: task === "" ? [] : [task],
           price: properties.find((each) => each.property_id === "price")?.value ?? null,
+          takes: "hosted",
           endpoints: [
             { name: "run", url: `${base}/run/${id}`, model: "url" },
             // The list leaves this out for BGE-M3, the model Cloudflare's batch docs use.
@@ -390,6 +413,7 @@ const cloudflare: Catalog = {
             input: [],
             output: task === "" ? [] : [task],
             price: model.pricing ?? null,
+            takes: kind === "chat" ? "enveloped" : "resold",
             endpoints: kind === "realtime" ? [] : [{ name: "run", url: `${base}/run` }],
           },
         ];

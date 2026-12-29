@@ -5,7 +5,8 @@
  * embeddings, reranking, speech, transcription, video, and images of providers pi-ai can't generate them with.
  *
  * A call can charge the user like `models.classify()`, so it runs only the models `settings.scriptModels` allows, and
- * only the model it names: the body can't name another, and only a catalog's own endpoints take a POST.
+ * only the model it names: the body can't name another or buy a service beside it (`model-alone.ts`), and only a
+ * catalog's own endpoints take a POST.
  */
 import type { Models } from "@earendil-works/pi-ai";
 import { isJsonValue, type JsonValue } from "@earendil-works/chord/json";
@@ -20,6 +21,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Type } from "typebox";
 import { type BatchShape, CATALOGS, type Catalog, type ServedModel } from "../models/catalogs.ts";
+import { isJsonRecord, type JsonRecord, type RequestFields, requireAlone } from "./model-alone.ts";
 import { rank, requireAllowed } from "./script-models.ts";
 import type { ToolGroup } from "./tool-search.ts";
 
@@ -176,40 +178,6 @@ async function withFiles(value: JsonValue, at: (path: string) => string): Promis
   );
 }
 
-/** Body fields that make a router run, and charge for, models or tools other than the model the call names. */
-const OTHERS = ["model", "models", "fallbacks", "preset", "plugins", "mcp_servers"];
-
-/** Whether `tool` only describes a function for the model to ask for; any other runs at the provider, for a price. */
-const describesFunction = (tool: JsonValue): boolean => {
-  if (typeof tool !== "object" || tool === null || Array.isArray(tool)) return false;
-  if (tool.type !== undefined) return tool.type === "function" || tool.type === "custom";
-  const keys = Object.keys(tool);
-  return (
-    tool.name !== undefined ||
-    (keys.length === 1 && /^function_?declarations$/i.test(keys[0] ?? ""))
-  );
-};
-
-/** Refuses a body that would run something besides `model`, which is all the user allowed. */
-function requireAlone(body: JsonValue, model: string): void {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return;
-  const other = OTHERS.find((key) => Object.hasOwn(body, key));
-  if (other !== undefined)
-    throw new Error(`Leave ${other} out of body: the call runs ${model} alone`);
-  const { tools } = body;
-  if (tools !== undefined && !(Array.isArray(tools) && tools.every(describesFunction)))
-    throw new Error(
-      `Only function tools in body.tools: the provider's own run other models or services, and the call runs ${model} alone`,
-    );
-  // Cloudflare's envelope holds the model's own body.
-  if (body.input !== undefined) requireAlone(body.input, model);
-}
-
-type JsonRecord = { readonly [key: string]: JsonValue };
-
-const isJsonRecord = (value: JsonValue | undefined): value is JsonRecord =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 /** What a batch may say beside its requests. */
 const BATCH_FIELDS: Readonly<Record<BatchShape, readonly string[]>> = {
   openai: ["endpoint", "completion_window", "provider", "callback_url", "metadata"],
@@ -217,11 +185,22 @@ const BATCH_FIELDS: Readonly<Record<BatchShape, readonly string[]>> = {
   cloudflare: [],
 };
 
+const REQUEST_FIELDS: Readonly<Record<Exclude<BatchShape, "cloudflare">, readonly string[]>> = {
+  openai: ["custom_id", "method", "url", "body"],
+  xai: ["batch_request_id", "batch_request"],
+};
+
 /**
  * A batch's body as its provider takes it, every request in it checked to run `model` alone, as the user allowed that
- * one only. `name` is the model's at the provider.
+ * one only. `name` is the model's at the provider; `takes` as for `requireAlone`.
  */
-function batchBody(shape: BatchShape, body: JsonRecord, model: string, name: string): JsonRecord {
+function batchBody(
+  shape: BatchShape,
+  body: JsonRecord,
+  model: string,
+  name: string,
+  takes: RequestFields,
+): JsonRecord {
   const field = shape === "xai" ? "batch_requests" : "requests";
   const { [field]: requests, ...rest } = body;
   // Cloudflare's queue reads results with a request too; it runs nothing.
@@ -229,22 +208,25 @@ function batchBody(shape: BatchShape, body: JsonRecord, model: string, name: str
     return { request_id: rest.request_id };
   if (!Array.isArray(requests) || requests.length === 0)
     throw new Error(`A batch needs body.${field}, a list of requests`);
-  requireAlone(rest, model);
   // Anything else could name a file of requests kept at the provider, which nothing here could check.
   const unknown = Object.keys(rest).find((key) => !BATCH_FIELDS[shape].includes(key));
   if (unknown !== undefined)
     throw new Error(
       `Leave ${unknown} out of body: a batch takes ${[field, ...BATCH_FIELDS[shape]].join(", ")}`,
     );
+  if (rest.provider !== undefined) requireAlone({ provider: rest.provider }, model, takes);
   const checked = requests.map((request, index) => {
     const wrong = () =>
       new Error(`body.${field}[${index}] is not a request as ${model.split("/")[0]} takes it`);
     if (!isJsonRecord(request)) throw wrong();
-    requireAlone(request, model);
-    if (shape === "cloudflare") return request;
+    if (shape === "cloudflare") {
+      requireAlone(request, model, takes);
+      return request;
+    }
+    if (Object.keys(request).some((key) => !REQUEST_FIELDS[shape].includes(key))) throw wrong();
     if (shape === "openai") {
       if (!isJsonRecord(request.body)) throw wrong();
-      requireAlone(request.body, model);
+      requireAlone(request.body, model, takes);
       return request;
     }
     // One entry, named for the endpoint that would take the request alone: { responses: { input } }.
@@ -252,7 +234,7 @@ function batchBody(shape: BatchShape, body: JsonRecord, model: string, name: str
       ? Object.entries(request.batch_request)
       : [];
     if (entry === undefined || others.length > 0 || !isJsonRecord(entry[1])) throw wrong();
-    requireAlone(entry[1], model);
+    requireAlone(entry[1], model, takes);
     return { ...request, batch_request: { [entry[0]]: { ...entry[1], model: name } } };
   });
   return { ...(shape === "openai" ? { model: name } : {}), ...rest, [field]: checked };
@@ -477,7 +459,7 @@ export function createProviderTools(
 
   const call = defineTool({
     name: "provider_call",
-    description: `Run one model of \`provider_models\`: a POST to its endpoint with the provider's own request fields (see its docs), such as { model: "opencode-go/text-embedding-3-small", body: { input: ["a", "b"] } }. ${PRICE_NOTE} Never put a model in \`body\`, or a tool the provider runs itself. In \`body\`, { "$file": path } becomes that file's base64 and { "$dataUrl": path } its data URL. \`files\` sends a multipart form with \`body\` as its other fields, \`upload\` a file as the raw request. Resolves to the JSON or text reply; audio, images and video, in base64 too, are saved and come as { file, mimeType, bytes }, as does a reply past 8 MB or a streamed one, whole. A video is usually a job: poll it with \`provider_get\`. A model with the endpoint "batches" takes many requests at once, usually cheaper, and answers within about a day: give \`body\` the provider's batch fields without the models, the requests inline or as { "$jsonl": path }, keep the batch's id, and read it later with \`provider_get\` (on Cloudflare, by calling again with only its request_id). Failed calls aren't retried.`,
+    description: `Run one model of \`provider_models\`: a POST to its endpoint with the provider's own request fields (see its docs), such as { model: "opencode-go/text-embedding-3-small", body: { input: ["a", "b"] } }. ${PRICE_NOTE} Permission covers the model's own run: \`body\` can't name a model, attach a document file, or turn on what costs extra beside it (web search, tools the provider runs, a faster tier), and in a documented request format a field Monchu doesn't know is refused. In \`body\`, { "$file": path } becomes that file's base64 and { "$dataUrl": path } its data URL. \`files\` sends a multipart form with \`body\` as its other fields, \`upload\` a media file as the raw request, to Cloudflare's own models (@cf/). Resolves to the JSON or text reply; audio, images and video, in base64 too, are saved and come as { file, mimeType, bytes }, as does a reply past 8 MB or a streamed one, whole. A video is usually a job: poll it with \`provider_get\`. A model with the endpoint "batches" takes many requests at once, usually cheaper, and answers within about a day: give \`body\` the provider's batch fields without the models, the requests inline or as { "$jsonl": path }, keep the batch's id, and read it later with \`provider_get\` (on Cloudflare, by calling again with only its request_id). Failed calls aren't retried.`,
     parameters: Type.Object({
       model: Type.String({ description: "<provider>/<id>" }),
       endpoint: Type.Optional(
@@ -489,7 +471,9 @@ export function createProviderTools(
           description: "Form field to a file path, or several",
         }),
       ),
-      upload: Type.Optional(Type.String({ description: "Path of the file to send as the body" })),
+      upload: Type.Optional(
+        Type.String({ description: "Path of the media file to send as the body" }),
+      ),
       save: Type.Optional(
         Type.String({
           description: "Where to save returned media, numbered if taken; default the temp folder",
@@ -529,12 +513,13 @@ export function createProviderTools(
       const filled = await withFiles(given, at);
       if (!isJsonRecord(filled)) throw new Error("body must be an object");
       const name = typeof endpoint.model === "object" ? endpoint.model.as : id;
+      const takes = model.takes ?? "documented";
       if (endpoint.batch !== undefined) {
         if (args.upload !== undefined || args.files !== undefined)
           throw new Error(
             'A batch takes no files: put its requests in body, as { "$jsonl": path }',
           );
-        const body = batchBody(endpoint.batch, filled, args.model, name);
+        const body = batchBody(endpoint.batch, filled, args.model, name, takes);
         const response =
           endpoint.batch === "xai"
             ? await submitToXai(connection, endpoint.url, body, signal)
@@ -546,18 +531,37 @@ export function createProviderTools(
               );
         return result(await reply(response, args.save === undefined ? undefined : at(args.save)));
       }
-      requireAlone(filled, args.model);
+      requireAlone(filled, args.model, takes);
+      // A form's fields can be files too.
+      requireAlone(
+        Object.fromEntries(Object.keys(args.files ?? {}).map((field) => [field, "a file"])),
+        args.model,
+        takes,
+      );
       const fields = {
         ...(endpoint.model === "url" || endpoint.model === "none" ? {} : { model: name }),
         ...filled,
+        // `auto` and null leave the choice to the provider, as leaving the field out does.
+        ...Object.fromEntries(
+          Object.entries(endpoint.defaults ?? {}).filter(([field]) =>
+            [undefined, null, "auto"].some((unset) => filled[field] === unset),
+          ),
+        ),
       };
       let body: BodyInit = JSON.stringify(fields);
       if (args.upload !== undefined) {
-        if (args.files !== undefined || args.body !== undefined || endpoint.model !== "url")
+        const type = typeOf(args.upload);
+        // Its content isn't checked, so it can't be a request: only media, where nothing extra is sold.
+        if (
+          args.files !== undefined ||
+          args.body !== undefined ||
+          takes !== "hosted" ||
+          !/^(audio|image|video)\//.test(type)
+        )
           throw new Error(
-            "upload sends the file alone, to an endpoint whose address names the model: use files or $file",
+            "upload sends an audio, image or video file alone, to a model Cloudflare hosts (@cf/): use body, files or $file",
           );
-        body = await openAsBlob(at(args.upload), { type: typeOf(args.upload) });
+        body = await openAsBlob(at(args.upload), { type });
       } else if (args.files !== undefined) {
         const form = new FormData();
         for (const [name, value] of Object.entries(fields))
