@@ -238,9 +238,12 @@ export function createClaudeCodeProvider(
   /** The current build's deferred and hidden tools; read on each request, so a reload applies to the next one. */
   claudeTools: () => ClaudeTools | undefined = () => undefined,
 ): Provider {
+  // Fable is part of a Max plan; on Pro, Claude Code bills it as extra usage without asking.
+  const offered =
+    config.plan === "max" ? /^claude-(fable|opus|sonnet|haiku)-/ : /^claude-(opus|sonnet|haiku)-/;
   const models = anthropicProvider()
     .getModels()
-    .filter((model) => /^claude-(opus|sonnet|haiku)-/.test(model.id))
+    .filter((model) => offered.test(model.id))
     .map((model) => {
       const longContext =
         oneMillion.has(model.id) ||

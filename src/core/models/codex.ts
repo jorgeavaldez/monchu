@@ -11,14 +11,21 @@ function withinBasePrice<T extends AnyModel>(model: T): T {
   return { ...model, contextWindow: Math.min(model.contextWindow, ...starts) };
 }
 
+/** Still in pi-ai's catalog, but retired from Codex's ChatGPT login in December 2026: requests to them fail. */
+const retired = new Set(["gpt-5.6-sol", "gpt-5.6-terra"]);
+
+function catalog<T extends AnyModel>(models: readonly T[]): T[] {
+  return models.filter((model) => !retired.has(model.id)).map(withinBasePrice);
+}
+
 /** Monchu always uses device-code OAuth, including when tests supply a faux Codex provider. */
 export function createCodexProvider(provider: Provider = openaiCodexProvider()): Provider {
   const oauth = provider.auth.oauth;
   if (oauth === undefined) throw new Error("Codex requires OAuth");
   return {
     ...provider,
-    getModels: () => provider.getModels().map(withinBasePrice),
-    getAllModels: () => (provider.getAllModels?.() ?? provider.getModels()).map(withinBasePrice),
+    getModels: () => catalog(provider.getModels()),
+    getAllModels: () => catalog(provider.getAllModels?.() ?? provider.getModels()),
     auth: {
       ...provider.auth,
       oauth: {

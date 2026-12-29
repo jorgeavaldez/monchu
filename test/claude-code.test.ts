@@ -86,6 +86,17 @@ describe("Claude Code subscription provider", () => {
     }
   });
 
+  it("offers Fable only on a Max plan, the one that includes it", async () => {
+    const value = await setup();
+    const fable = (plan: ClaudeConfig["plan"]) =>
+      createClaudeCodeProvider(value.directory, { ...config, plan })
+        .getModels()
+        .map((model) => model.id)
+        .filter((id) => id.includes("fable"));
+    expect(fable("max")).toContain("claude-fable-5-2");
+    expect(fable("pro")).toEqual([]);
+  });
+
   it("stores only setup-tokens locally, rejects API-key login and reopens without ambient credentials", async () => {
     const value = await setup();
     const models = await openModels(value.directory);

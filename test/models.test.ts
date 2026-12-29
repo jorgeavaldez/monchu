@@ -113,6 +113,15 @@ describe("Monchu models", () => {
     expect(front.config.worker.provider).toBe("claude-code");
   });
 
+  it("leaves out the Codex models a ChatGPT login can no longer use", async () => {
+    const value = await setup();
+    const models = await openModels(value.directory);
+    const ids = models.getModels("openai-codex").map((model) => model.id);
+    expect(ids).toContain(defaultConfig().worker.modelId);
+    expect(ids).not.toContain("gpt-5.6-sol");
+    expect(ids).not.toContain("gpt-5.6-terra");
+  });
+
   it("logs in to Cloudflare locally and reopens its key/account without exposing them", async () => {
     const value = await setup();
     const models = await openModels(value.directory);
