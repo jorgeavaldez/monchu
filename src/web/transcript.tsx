@@ -604,19 +604,31 @@ const placed = new WeakMap<Notice, Map<ConversationView["conversation"]["id"], n
 /**
  * The entry a notice follows in `view`: the newest one shown when it was posted, or for a conversation not attached
  * then, the last one sent before it. A context marker sits where its context starts whatever its id, so it never counts.
+ * While that may be among what isn't loaded yet, the place is looked for again as more loads.
  */
-function anchor(item: Notice, view: ConversationView): number {
+function anchor(item: Notice, view: Loaded): number {
   const key = view.conversation.id;
   const known = item.after.get(key) ?? placed.get(item)?.get(key);
   if (known !== undefined) return known;
   let found = -1;
   let latest = 0;
-  for (const entry of view.entries) {
+  let missing = false;
+  for (const row of view.rows) {
+    if (row.kind !== "entry") {
+      missing = true;
+      continue;
+    }
+    const { entry } = row;
     if (entry.head !== undefined) continue;
-    latest = Math.max(latest, sentAt(entry) ?? latest);
+    const sent = sentAt(entry);
+    latest = Math.max(latest, sent ?? latest);
     if (latest > item.at) break;
+    // A tool result has no time of its own: after what is missing, only the next message tells.
+    if (sent === undefined && missing) continue;
     found = entry.id;
+    missing = false;
   }
+  if (missing) return found;
   const map = placed.get(item) ?? new Map<ConversationView["conversation"]["id"], number>();
   map.set(key, found);
   placed.set(item, map);
@@ -658,6 +670,18 @@ function questions(
     if (labeled(shown, item)) for (const id of open) asked.add(id);
   }
   return asked;
+}
+
+/**
+ * The entry to load back to for the question of `reply`, the oldest message the inbox has: a page further back each
+ * time, until the person's message or something the front said before it is loaded.
+ */
+function beforeReply(reply: number, entries: readonly EntryRecord[]): number {
+  const before = entries.filter((entry) => entry.head === undefined && entry.id < reply);
+  const found = before.some(
+    (entry) => typed(entry) || (entry.kind === "pi.assistant" && addressable(entry)),
+  );
+  return found ? reply : Math.min(reply, ...before.map((entry) => entry.id)) - 1;
 }
 
 /** Whether an entry with this inbox label shows under `shown`, the feed's filter; `asked` from `questions`. */
@@ -944,13 +968,14 @@ export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
   const shownPages = useRef(pages);
   if (pages !== shownPages.current) {
     shownPages.current = pages;
-    // Measured as the page renders, before the new entries are in the DOM. A context's mark may move as they come.
+    // Measured as the page renders, before the new entries are in the DOM. A context's mark or a notice may move as they
+    // come, so the reader's place is a message's.
     const element = main.current;
     if (element !== null && left.peek() !== undefined) {
       const top = element.getBoundingClientRect().top;
       for (const child of element.children) {
         const box = child.getBoundingClientRect();
-        if (box.bottom <= top || child.matches(".earlier, .context")) continue;
+        if (box.bottom <= top || child.matches(".earlier, .context, .notice, .job")) continue;
         held.current = { element: child, top: box.top };
         break;
       }
@@ -1078,8 +1103,9 @@ export function Transcript({ view, front }: { view: Loaded; front: boolean }) {
     .map((item) => item.entry);
   const oldest = filtered ? Math.min(...counted) : Infinity;
   const wanted =
-    shownFilter.kind === "reply"
-      ? (inbox.value.findLast((item) => item.entry < oldest)?.entry ?? oldest)
+    shownFilter.kind === "reply" && Number.isFinite(oldest)
+      ? (inbox.value.findLast((item) => item.entry < oldest)?.entry ??
+        beforeReply(oldest, view.entries))
       : oldest;
   const missed = view.rows.findLast((row) => row.kind === "gap")?.upTo;
   useEffect(() => {

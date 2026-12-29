@@ -51,6 +51,7 @@ import {
   MouseRegion,
   ScrollView,
   SelectList,
+  sliceByColumn,
   Spacer,
   Text,
   TruncatedText,
@@ -62,6 +63,7 @@ import {
   type SelectItem,
   type Terminal,
   type TuiMouseEvent,
+  visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { Goal, PinnedMessage, QueueChange, RootSummary } from "../api/client.ts";
 import { formatBytes, messageParts } from "../api/attachments.ts";
@@ -326,6 +328,9 @@ class Chat extends Container {
   // Hosts one child at a time so Container's own dispatch translates mouse events into it.
   private readonly hit = new Container();
 
+  /** Draws row `row` with its first `columns` columns blank, while set. */
+  cover: { row: number; columns: number } | undefined;
+
   /** Children before `index` change only through `changed`. */
   settle(index: number): void {
     this.settled = index;
@@ -397,6 +402,15 @@ class Chat extends Container {
   }
 
   override render(width: number): string[] {
+    const lines = this.lines(width);
+    const { cover } = this;
+    const line = cover === undefined ? undefined : lines[cover.row];
+    if (cover === undefined || line === undefined) return lines;
+    const rest = sliceByColumn(line, cover.columns, width, true);
+    return lines.with(cover.row, " ".repeat(cover.columns) + rest);
+  }
+
+  private lines(width: number): string[] {
     const settled = Math.min(this.settled, this.children.length);
     if (this.cache?.width !== width || this.cache.heights.length > settled)
       this.cache = { width, lines: [], heights: [] };
@@ -440,8 +454,71 @@ class Chat extends Container {
   }
 }
 
+/** Marks the search's selected match in a frame; zero-width, and gone before the frame reaches the terminal. */
+const SELECTED = "\x1b_monchu:match\x07";
+
+/**
+ * Pi's screen. Its search remembers the selected match by row, so rows loaded above would leave another one selected;
+ * this says where the selected match was drawn, and searches again from a row.
+ */
+class Screen extends TuiAltScreen {
+  /** Pi's search box, the one overlay here. */
+  private search: Component | undefined;
+  /** Where in the chat the search's selected match starts, as last drawn; `undefined` when none was. */
+  match: { row: number; column: number } | undefined;
+  private readonly scrollTop: () => number;
+
+  constructor(terminal: Terminal, directory: string, scrollTop: () => number) {
+    // As in Pi, the editor draws its own cursor; a shown hardware cursor is moved and re-shown every frame.
+    super(terminal, false, directory, {
+      // A tap on any OSC 8 link, such as a markdown link in a reply, opens it in the browser.
+      openUrl: (url) => void openUrl(url),
+      searchCurrentMatchStyle: (text) => `${SELECTED}\x1b[1;7m${text}\x1b[22;27m`,
+    });
+    this.scrollTop = scrollTop;
+    // What gets here goes to the search box, after Pi took the keys that move between matches or scroll. A changed query
+    // shows its match, if it has one, in the next frame.
+    this.addInputListener(() => {
+      if (this.hasOverlay()) this.match = undefined;
+      return undefined;
+    });
+  }
+
+  /**
+   * Searches again for what is typed: `from` gets the search to run, which selects the first match from the top of the
+   * view as it is then. Pi searches anew only when the query changes, so a character no text has is typed and deleted.
+   */
+  searchAgain(from: (search: () => void) => void): void {
+    this.search?.handleInput?.("\u200b");
+    this.renderNow();
+    from(() => this.search?.handleInput?.("\x7f"));
+  }
+
+  override showOverlay(...overlay: Parameters<TuiAltScreen["showOverlay"]>) {
+    [this.search] = overlay;
+    this.match = undefined;
+    return super.showOverlay(...overlay);
+  }
+
+  protected override compositeOverlays(lines: string[], width: number, height: number): string[] {
+    const row = lines.findIndex((line) => line.includes(SELECTED));
+    const [before] = lines[row]?.split(SELECTED, 1) ?? [];
+    if (before === undefined) return super.compositeOverlays(lines, width, height);
+    this.match = { row: this.scrollTop() + row, column: visibleWidth(before) };
+    return super.compositeOverlays(
+      lines.map((line) => line.replaceAll(SELECTED, "")),
+      width,
+      height,
+    );
+  }
+}
+
+/** A line of the chat: an entry, and how many rows into it. */
+type Place = { entry: number; offset: number };
+
 /** The chat's viewport: it follows the newest line until the reader scrolls back, and says when it moved. */
 class ChatView extends ScrollView {
+  private still = false;
   private readonly moved: () => void;
 
   constructor(chat: Chat, moved: () => void) {
@@ -462,6 +539,29 @@ class ChatView extends ScrollView {
   hold(top: number, contentHeight: number, requestRender: () => void): void {
     super.updateLayout(contentHeight, this.viewportHeight, requestRender);
     this.scrollTo(top, { disableFollow: true });
+  }
+
+  /** Runs `act` with row `top` at the top of the view, even one too near the end to scroll there, then goes back. */
+  from(top: number, act: () => void): void {
+    const { scrollTop, isFollowingEnd, viewportHeight } = this;
+    this.hold(top, top + viewportHeight, () => {});
+    act();
+    this.hold(scrollTop, scrollTop + viewportHeight, () => {});
+    if (isFollowingEnd) this.scrollToEnd();
+  }
+
+  /** Runs `act` with the view staying where it is, whatever asks it to scroll. */
+  stay(act: () => void): void {
+    this.still = true;
+    try {
+      act();
+    } finally {
+      this.still = false;
+    }
+  }
+
+  override scrollTo(...to: Parameters<ScrollView["scrollTo"]>): void {
+    if (!this.still) super.scrollTo(...to);
   }
 }
 
@@ -496,7 +596,7 @@ type Handlers = {
 
 /** Pi's viewport/editor/message components over committed Durable views. No agent loop lives here. */
 export class MonchuTui {
-  readonly ui: TuiAltScreen;
+  readonly ui: Screen;
   private readonly chat = new Chat();
   private readonly workers = new Container();
   private readonly queue = new Container();
@@ -566,9 +666,8 @@ export class MonchuTui {
   constructor(terminal: Terminal, home: string, handlers: Handlers) {
     this.handlers = handlers;
     this.cwd = home;
-    // As in Pi, the editor draws its own cursor; a shown hardware cursor is moved and re-shown every frame.
-    // A tap on any OSC 8 link, such as a markdown link in a reply, opens it in the browser.
-    this.ui = new TuiAltScreen(terminal, false, home, { openUrl: (url) => void openUrl(url) });
+    this.transcript = new ChatView(this.chat, () => this.loadNear());
+    this.ui = new Screen(terminal, home, () => this.transcript.scrollTop);
     this.editor = new Editor(
       this.ui,
       {
@@ -591,7 +690,6 @@ export class MonchuTui {
       handlers.submit(text, this.mode, this.takeFiles());
     };
     this.editorContainer.addChild(this.editor);
-    this.transcript = new ChatView(this.chat, () => this.loadNear());
     const dock = new VStack([
       { component: this.workers, shrink: 1, minSize: 0 },
       { component: this.queue, shrink: 1, minSize: 0 },
@@ -1181,7 +1279,11 @@ export class MonchuTui {
         ? mark.data.reason
         : undefined;
     const reader = same ? this.reader() : undefined;
+    const searching = this.ui.hasOverlay();
+    const found = searching && same ? this.ui.match : undefined;
+    const match = found === undefined ? undefined : this.placeOf(found.row);
     const rows = this.applied?.rows;
+    let moved = rebuilt;
     this.applied = view;
     this.conversationId = view.conversation.id;
     // A notice follows the entries shown when it was posted; a rebuild, such as a view switch, moves it below the new ones.
@@ -1207,7 +1309,7 @@ export class MonchuTui {
       this.ui.resetTextSelection();
       for (const row of view.rows) this.addRow(row, true);
     } else if (rows !== view.rows) {
-      const moved = this.splice(view.rows.slice(0, end + 1));
+      moved = this.splice(view.rows.slice(0, end + 1));
       for (const row of added) this.addRow(row, false);
       if (moved) this.restore(reader);
     }
@@ -1278,6 +1380,7 @@ export class MonchuTui {
     this.setFooter({ cwd: this.cwd, worker: selected, model: state.model });
     // The alt screen rewrites every changed row; a forced render would clear the screen first and flash.
     this.showMode();
+    if (moved && searching) this.keepMatch(match, found?.column ?? 0);
   }
 
   private addNotice(notice: { text: string; kind: NoticeKind }): void {
@@ -1364,19 +1467,23 @@ export class MonchuTui {
   }
 
   /** The entry at the top of the view and how far into it the reader is; `undefined` while they follow the end. */
-  private reader(): { entry: number; offset: number } | undefined {
-    if (this.transcript.isFollowingEnd) return undefined;
+  private reader(): Place | undefined {
+    return this.transcript.isFollowingEnd ? undefined : this.placeOf(this.transcript.scrollTop);
+  }
+
+  /** The entry a chat row belongs to, and how far into it the row is. */
+  private placeOf(at: number): Place | undefined {
     this.chat.render(this.ui.terminal.columns);
     const tops = this.chat.tops();
     // A result shown without its call goes once the call loads, so it can't hold the reader's place.
     const passing = new Set([...this.orphans.values()].map((orphan) => orphan.entry));
-    let found: { entry: number; offset: number } | undefined;
+    let found: Place | undefined;
     for (const row of this.applied?.rows ?? []) {
       if (row.kind !== "entry" || passing.has(row.entry.id)) continue;
       const child = this.rendered.get(row.entry.id);
       const top = child === undefined ? undefined : tops.get(child);
       if (top === undefined) continue;
-      const offset = this.transcript.scrollTop - top;
+      const offset = at - top;
       if (found !== undefined && offset < 0) break;
       found = { entry: row.entry.id, offset };
     }
@@ -1384,13 +1491,43 @@ export class MonchuTui {
   }
 
   /** Puts the reader back where they were once the chat's rows moved. */
-  private restore(reader: { entry: number; offset: number } | undefined): void {
+  private restore(reader: Place | undefined): void {
     if (reader === undefined) return;
     const height = this.chat.render(this.ui.terminal.columns).length;
-    const child = this.rendered.get(reader.entry);
+    const row = this.rowOf(reader);
+    if (row !== undefined) this.transcript.hold(row, height, () => this.ui.requestRender());
+  }
+
+  /** The chat row a place is at now, as last rendered. */
+  private rowOf({ entry, offset }: Place): number | undefined {
+    const child = this.rendered.get(entry);
     const top = child === undefined ? undefined : this.chat.top(child);
-    if (top !== undefined)
-      this.transcript.hold(top + reader.offset, height, () => this.ui.requestRender());
+    return top === undefined ? undefined : top + offset;
+  }
+
+  /**
+   * Once the chat's rows moved under an open search, has it select the match it was on, `column` columns into a line,
+   * wherever the reader is; or go to the first from the top of the view when it was on none.
+   */
+  private keepMatch(match: Place | undefined, column: number): void {
+    this.ui.searchAgain((search) => {
+      const row = match === undefined ? undefined : this.rowOf(match);
+      if (row === undefined) {
+        this.ui.match = undefined;
+        search();
+        return;
+      }
+      this.transcript.from(row, search);
+      this.ui.match = { row, column };
+      this.transcript.stay(() => {
+        // The search takes the first match on the line, so any before the selected one is covered as it looks. It then
+        // keeps the one it took, which stays in place as they come back.
+        this.chat.cover = { row, columns: column };
+        this.ui.renderNow();
+        this.chat.cover = undefined;
+        this.ui.renderNow();
+      });
+    });
   }
 
   /** Loads what isn't loaded within a screen of the reader, a page at a time; each page's own layout asks again. */

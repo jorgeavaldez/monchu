@@ -25,6 +25,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Server as MonchuServer } from "../src/api/contract.ts";
 import { noticeText } from "../src/api/notices.ts";
 import { attachSocket, socketPath } from "../src/server/socket.ts";
+import type { RootClient } from "../src/api/client.ts";
+import { shortId } from "../src/api/ids.ts";
 import { encodePng } from "./png.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -710,6 +712,86 @@ async function coreStatus(home: string) {
     const { core } = server.status.value;
     server.release();
     return core;
+  } finally {
+    await attached.close();
+  }
+}
+
+/** Has the reader leave the end of the transcript, once the key's own smooth scroll is over. */
+async function readBack(): Promise<void> {
+  await browser("focus", ".transcript");
+  await browser("press", "PageUp");
+  await browser("wait", "500");
+}
+
+/**
+ * Takes a reader who left the end to the top of the transcript at once, and waits for the page that loads there. The
+ * first line with `word`, in its text or class, stays where it is.
+ */
+async function loadAtTop(word: string): Promise<void> {
+  await page(`(() => {
+    const main = document.querySelector(".transcript");
+    const line = [...main.children].find((item) => (item.className + item.textContent).includes(${JSON.stringify(word)}));
+    main.scrollTop = 0;
+    window.moved = undefined;
+    let count = main.children.length;
+    let top = line.getBoundingClientRect().top;
+    const frame = () => {
+      const now = line.getBoundingClientRect().top;
+      if (main.children.length > count + 5) return (window.moved = Math.abs(now - top));
+      count = main.children.length;
+      top = now;
+      requestAnimationFrame(frame);
+    };
+    frame();
+  })()`);
+  await browser("wait", "--fn", "window.moved !== undefined").catch(async () => {
+    const state = await page(`(() => {
+      const main = document.querySelector(".transcript");
+      const more = main.querySelector(".earlier");
+      return JSON.stringify([main.scrollTop, main.scrollHeight, more?.getBoundingClientRect().top, more?.getAttribute("aria-busy"), document.querySelector(".link")?.dataset.state]);
+    })()`);
+    throw new Error(
+      `nothing loaded at the top (scroll, height, earlier, busy, link): ${text(state)}`,
+    );
+  });
+  const moved = Number(await page("window.moved"));
+  check(moved <= 2, `the reader's line moved ${moved} px as history loaded above it`);
+}
+
+/**
+ * Another client of the root the page shows, saying things while the page is away: `say` resolves with the short id of
+ * the front's reply once its turn is over.
+ */
+async function elsewhere(
+  home: string,
+  talk: (say: (message: string) => Promise<string>, root: RootClient) => Promise<void>,
+): Promise<void> {
+  const id = text(await page(`new URLSearchParams(location.search).get("root")`));
+  const attached = await attachSocket(socketPath(home), (error) => console.error(error.message));
+  if (attached === undefined) throw new Error("the client that goes on couldn't connect");
+  try {
+    const root = attached.client.root(await attached.client.findRoot(id));
+    const view = await root.viewState();
+    await talk(async (message) => {
+      const before = view.value.entries.at(-1)?.id ?? 0;
+      await root.submit(message, randomBytes(8).toString("hex"), "followUp");
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        const { docs, entries } = view.value;
+        const last = entries.at(-1);
+        if (
+          last !== undefined &&
+          last.id > before &&
+          last.kind === "pi.assistant" &&
+          docs["pi.live"]?.run === undefined
+        )
+          return shortId(last.id);
+        if (Date.now() > deadline) throw new Error(`"${message.slice(0, 40)}" never finished`);
+        await new Promise((next) => setTimeout(next, 50));
+      }
+    }, root);
+    view.dispose();
   } finally {
     await attached.close();
   }
@@ -3958,34 +4040,94 @@ async function journeys(
       const opened = Number(await page(rows));
       // The journeys before this one ran more tool calls than a window of the conversation holds.
       check(opened > 0 && opened <= 100, `the page opened with ${opened} tool rows`);
-      await browser("focus", ".transcript");
-      // Each frame, where a line the reader has sits, and how many rows are loaded.
-      await page(`(() => {
-        const main = document.querySelector(".transcript");
-        const line = main.querySelector(".tool");
-        window.frames = [];
-        const frame = () => {
-          window.frames.push([line.getBoundingClientRect().top, ${rows}]);
-          requestAnimationFrame(frame);
-        };
-        frame();
-      })()`);
-      let shown = opened;
-      for (let pages = 0; pages < 3; pages++) {
-        await browser("press", "Home");
-        await browser("wait", "--fn", `${rows} > ${shown}`);
-        shown = Number(await page(rows));
-      }
-      // The key's own smooth scroll goes on meanwhile, a part of a screen a frame; the rows added are screens of them.
-      const moved = Number(
-        await page(
-          `Math.max(...window.frames.map(([top, count], at) => at > 0 && count > window.frames[at - 1][1] ? Math.abs(top - window.frames[at - 1][0]) : 0))`,
-        ),
-      );
-      check(moved < HEIGHT / 2, `the reader's line moved ${moved} px as history loaded above it`);
+      await readBack();
+      for (let pages = 0; pages < 3; pages++) await loadAtTop("tool");
+      const shown = Number(await page(rows));
+      check(shown > opened, `scrolling back loaded no tool rows past the ${opened} there`);
       await capture("long-history", home, origin);
       await browser("press", "End");
       return `a reload opened on ${opened} tool rows; scrolling back loaded ${shown}, the reader's line staying put`;
+    },
+  );
+
+  await journey(
+    "history: a notice among what isn't loaded goes to its place as that loads, the reader's line staying put",
+    async () => {
+      await menuSend("work history-notice look into it");
+      const spoke = `document.querySelector(".transcript")?.textContent`;
+      await elsewhere(home, async (_say, root) => {
+        const view = await root.viewState("history-notice");
+        const tell = async (from: number, to: number) => {
+          for (let at = from; at < to; at++) {
+            await root.messageWorker("history-notice", `errand ${at}.`, `errand-${at}`, "followUp");
+            const deadline = Date.now() + 20_000;
+            while (
+              !JSON.stringify(view.value.entries.slice(-6)).includes(`errand ${at}.`) ||
+              view.value.docs["pi.live"]?.run !== undefined
+            ) {
+              if (Date.now() > deadline) throw new Error(`errand ${at} never finished`);
+              await new Promise((next) => setTimeout(next, 20));
+            }
+          }
+        };
+        await tell(0, 10);
+        await browser("fill", "textarea", "/nosuchcommand");
+        await browser("press", "Enter");
+        await browser("wait", "--fn", `${spoke}.includes("Unknown command")`);
+        // More than a window of the worker's conversation, which the page hasn't opened yet.
+        await tell(10, 40);
+        view.dispose();
+      });
+      await browser("fill", "textarea", "/agents history-notice");
+      await browser("press", "Enter");
+      await browser("wait", "--fn", `${spoke}?.includes("errand 39.")`);
+      const errands = `[...document.querySelectorAll(".transcript > *")].flatMap((item) => /errand \\d+\\.|Unknown command/.exec(item.textContent)?.[0] ?? [])`;
+      const opened = list(await page(errands)).map(text);
+      check(
+        opened[0] === "Unknown command" && !opened.includes("errand 10."),
+        `the worker opened on ${opened.slice(0, 3).join()}`,
+      );
+      // At the very top the notice is the reader's first line, over messages that stay where they are.
+      await readBack();
+      await loadAtTop("errand");
+      for (let at = 0; at < 10 && !list(await page(errands)).includes("errand 0."); at++) {
+        await browser("press", "Home");
+        await browser("wait", "300");
+      }
+      const all = list(await page(errands)).map(text);
+      const at = all.indexOf("Unknown command");
+      check(
+        all[at - 1] === "errand 9." && all[at + 1] === "errand 10.",
+        `the notice is between ${all[at - 1]} and ${all[at + 1]}`,
+      );
+      await frontView();
+      return "a notice posted before what the page had loaded went between the messages it was posted between, and the reader's line didn't move";
+    },
+  );
+
+  await journey(
+    "history: under the replies filter a root's first reply shows its question, however long the work between them",
+    async () => {
+      const root = `new URLSearchParams(location.search).get("root")`;
+      const first = text(await page(root));
+      await menuCommand("/roots", "roots");
+      await browser("click", lineButton("new root"));
+      await browser("wait", "--fn", `${root} !== ${JSON.stringify(first)}`);
+      await readyEditor();
+      await elsewhere(home, async (say) => {
+        await say(`label ${await say("tools 120")} reply`);
+        for (let round = 0; round < 2; round++) await say("tools 40");
+      });
+      await browser("reload");
+      await readyEditor();
+      const question = `[...document.querySelectorAll(".user")].some((item) => item.textContent.includes("tools 120"))`;
+      check((await page(question)) === false, "the question was loaded before the filter was on");
+      await browser("click", ".filters [aria-label=replies]");
+      await browser("wait", "--fn", question);
+      await browser("click", ".filters button:first-child");
+      await browser("open", `${url}?root=${first}`);
+      await readyEditor();
+      return "120 tool calls stand between them; the filter loaded back to the question";
     },
   );
 
@@ -4071,30 +4213,9 @@ async function journeys(
       })()`);
       await server.stop();
       await server.start();
-      const id = text(await page(`new URLSearchParams(location.search).get("root")`));
-      const attached = await attachSocket(socketPath(home), (error) =>
-        console.error(error.message),
-      );
-      if (attached === undefined) throw new Error("the client that goes on couldn't connect");
-      try {
-        const root = attached.client.root(await attached.client.findRoot(id));
-        const view = await root.viewState();
-        for (let round = 0; round < 3; round++) {
-          await root.submit("tools 40", `missed-${round}`, "followUp");
-          const deadline = Date.now() + 20_000;
-          let done = false;
-          while (!done) {
-            if (Date.now() > deadline) throw new Error("the faux tools never finished");
-            await new Promise((next) => setTimeout(next, 50));
-            const { docs, entries } = view.value;
-            const last = entries.at(-1);
-            done = last?.kind === "pi.assistant" && docs["pi.live"]?.run === undefined;
-          }
-        }
-        view.dispose();
-      } finally {
-        await attached.close();
-      }
+      await elsewhere(home, async (say) => {
+        for (let round = 0; round < 3; round++) await say("tools 40");
+      });
       await page("window.away = false");
       await browser("wait", "--fn", live);
       // More than a window holds: the start of it is read from history once the reader is near, on a wide screen only
@@ -4112,6 +4233,110 @@ async function journeys(
       await capture("missed", home, origin);
       await browser("press", "End");
       return "120 tool calls ran while it was away; all came in after where it left off, in the same page";
+    },
+  );
+
+  await journey(
+    "missed, filtered: asks said in three drops show under the asks filter, the second drop cutting the first's loading short",
+    async () => {
+      const live = `document.querySelector('.link[data-state="live"]') !== null`;
+      await browser("wait", "--fn", live);
+      // Every socket from here on can be cut, and none opens while the page is away.
+      await page(`(() => {
+        window.webCheckMark = 2;
+        window.sockets = [];
+        window.away = false;
+        window.WebSocket = new Proxy(window.WebSocket, {
+          construct: (target, [url, ...rest]) => {
+            const socket = new target(window.away ? "ws://127.0.0.1:9/" : url, ...rest);
+            window.sockets.push(socket);
+            return socket;
+          },
+        });
+        window.cut = () => {
+          window.away = true;
+          for (const socket of window.sockets.splice(0)) socket.close();
+        };
+      })()`);
+      await server.stop();
+      await server.start();
+      await browser("wait", "--fn", `window.sockets.length > 0 && ${live}`);
+      // An ask is there already, so the oldest message the filter wants stays the same through both drops.
+      await elsewhere(home, async (say) => {
+        await say(`label ${await say("which way at first")} ask`);
+      });
+      await browser("wait", "--fn", `document.querySelector(".askCard") !== null`);
+      await browser("click", ".filters button:nth-child(2)");
+      const asks: string[] = [];
+      // An ask, then more than a window of the conversation after it.
+      const missAsk = () =>
+        elsewhere(home, async (say) => {
+          const id = await say(`which way after ${asks.length} drops`);
+          await say(`label ${id} ask`);
+          for (let round = 0; round < 3; round++) await say("tools 40");
+          asks.push(id);
+        });
+      await page("window.cut()");
+      await missAsk();
+      // The moment the page is back it asks for what it missed; the link goes again before that can come.
+      await page(`(() => {
+        const send = WebSocket.prototype.send;
+        window.cutShort = 0;
+        WebSocket.prototype.send = function (data) {
+          const sent = send.call(this, data);
+          const words = typeof data === "string" ? data : new TextDecoder().decode(data);
+          if (words.includes('EntryId"')) {
+            WebSocket.prototype.send = send;
+            window.cutShort++;
+            window.cut();
+          }
+          return sent;
+        };
+        window.away = false;
+      })()`);
+      await browser("wait", "--fn", "window.cutShort === 1");
+      check(
+        (await page(`!document.getElementById("m-${asks[0]}")`)) === true,
+        "the first ask came in before the link went again",
+      );
+      const shown = `[...document.querySelectorAll(".askCard .stamp[id]")].map((item) => item.id.slice(2))`;
+      const back = async () => {
+        await missAsk();
+        await page("window.away = false");
+        await browser("wait", "--fn", live);
+        await browser(
+          "wait",
+          "--fn",
+          `(() => { const ids = ${shown}; return ${JSON.stringify(asks)}.every((id) => ids.includes(id)); })()`,
+        );
+      };
+      await back();
+      // Once more, with everything before it loaded.
+      await page("window.cut()");
+      await back();
+      const ids = list(await page(shown)).map(text);
+      check(
+        JSON.stringify(ids.slice(-3)) === JSON.stringify(asks) && new Set(ids).size === ids.length,
+        `the asks filter shows ${ids.join()}, not ${asks.join()} last, each once`,
+      );
+      await capture("missed-asks", home, origin);
+      await browser("click", ".filters button:first-child");
+      const between = `(() => {
+        const asks = ${JSON.stringify(asks)}.map((id) => document.getElementById("m-" + id));
+        return asks.slice(1).map((to, at) => [...document.querySelectorAll(".transcript .tool")].filter((item) =>
+          asks[at].compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING &&
+          to.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING).length);
+      })()`;
+      check(
+        (await page(`document.querySelector('[aria-label="missed messages"]') === null`)) === true,
+        "something still shows as missed",
+      );
+      // The label is a call too.
+      const tools = list(await page(between)).join();
+      check(tools === "121,121", `${tools} tool calls between the asks, not 121 each`);
+      check((await page("window.webCheckMark")) === 2, "the page reloaded");
+      await browser("press", "End");
+      return `asks ${asks.join(", ")}, each before 120 tool calls, show in the same page, nothing missing between them`;
     },
   );
 

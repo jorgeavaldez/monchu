@@ -614,6 +614,131 @@ it("searches the whole context, though only its newest entries were loaded", asy
   }
 }, 30_000);
 
+it("keeps the match a search selected when the rest of the context loads", async () => {
+  const value = await setup();
+  const { harness, root } = await open(value);
+  await root.commit(async (tx) => {
+    for (let index = 0; index < 300; index++)
+      await tx.appendEntry(root.id, {
+        kind: "pi.user",
+        model: [
+          {
+            role: "user",
+            content: `note ${index}.${index % 10 === 0 ? " needle" : index === 41 ? " thimble" : index % 50 === 45 ? " bobbin, bobbin, bobbin" : ""}`,
+            timestamp: 1700000000000,
+          },
+        ],
+      });
+  }, context);
+  initTheme("dark");
+  const screen = new VirtualTerminal(60, 20);
+  // The context loads only when the test says so, after the query was typed.
+  const ui = new MonchuTui(screen, value.directory, {
+    submit: () => {},
+    editQueued: () => {},
+    abort: () => {},
+    exit: () => {},
+  });
+  const states: Awaited<ReturnType<typeof viewState>>[] = [];
+  const show = async () => {
+    const state = await viewState(root, context);
+    states.push(state);
+    state.subscribe((view) => ui.apply(view));
+    ui.apply(state.value, undefined, true);
+    ui.ui.renderNow(true);
+    return state.transcript;
+  };
+  const type = (keys: string) => {
+    screen.sendInput(keys);
+    ui.ui.renderNow();
+  };
+  /** The highlighted line, and the search box's count. */
+  const selected = async () => {
+    ui.ui.renderNow();
+    const line = ui.ui.getScreenLines().find((each) => each.includes("\x1b[1;7m"));
+    const view = (await screen.flushAndGetViewport()).join("\n");
+    return [/note \d+/.exec(line ?? "")?.[0], / (\d+\/\d+|No matches) /.exec(view)?.[1]];
+  };
+  const search = "\x1b[102;6u";
+  const previous = "\x1b[13;2u";
+  try {
+    ui.start();
+    let transcript = await show();
+    type(search);
+    type("needle");
+    type(previous);
+    type(previous);
+    const [line, count] = await selected();
+    expect(line).toBeDefined();
+    const loaded = Number(count?.split("/")[1]);
+    const place = (await screen.flushAndGetViewport()).filter((each) => each.includes("note"));
+    await transcript.loadContext();
+    const [nth] = (count ?? "").split("/").map(Number);
+    // The same line stays selected and in place; the count tells how many came in above it.
+    expect(await selected()).toEqual([line, `${(nth ?? 0) + 30 - loaded}/30`]);
+    expect((await screen.flushAndGetViewport()).filter((each) => each.includes("note"))).toEqual(
+      place,
+    );
+    type(previous);
+    expect((await selected())[0]).toBe(`note ${Number(line?.slice(5)) - 10}`);
+    type("\x1b");
+
+    // A reader who scrolled away from the match stays where they are, and goes on from it.
+    transcript = await show();
+    type(search);
+    type("needle");
+    const at = Number((await selected())[0]?.slice(5));
+    for (let page = 0; page < 3; page++) type("\x1b[5~");
+    expect((await selected())[0]).toBeUndefined();
+    const away = (await screen.flushAndGetViewport()).filter((each) => each.includes("note"));
+    await transcript.loadContext();
+    expect(await selected()).toEqual([undefined, `${at / 10 + 1}/30`]);
+    expect((await screen.flushAndGetViewport()).filter((each) => each.includes("note"))).toEqual(
+      away,
+    );
+    type(previous);
+    expect(await selected()).toEqual([`note ${at - 10}`, `${at / 10}/30`]);
+    type("\x1b");
+
+    // Of several matches on one line, the same one stays selected, and the next is the one after it.
+    for (const nth of [1, 2, 3]) {
+      transcript = await show();
+      type(search);
+      type("bobbin");
+      type("\x1b[1;5F");
+      // From the last match, so the count from the end is the same however much is loaded.
+      while (!/^(\d+)\/\1$/.test((await selected())[1] ?? "")) type("\r");
+      for (let back = 3; back > nth; back--) type(previous);
+      const on = () => {
+        const line = ui.ui.getScreenLines().find((each) => each.includes("\x1b[1;7m")) ?? "";
+        return line.slice(0, line.indexOf("\x1b[1;7m")).split("bobbin").length;
+      };
+      expect(on()).toBe(nth);
+      await transcript.loadContext();
+      expect(await selected()).toEqual(["note 295", `${15 + nth}/18`]);
+      expect(on()).toBe(nth);
+      expect((await screen.flushAndGetViewport()).join("\n")).toContain("bobbin, bobbin, bobbin");
+      type(previous);
+      expect((await selected())[1]).toBe(`${14 + nth}/18`);
+      type("\x1b");
+    }
+
+    // A query with nothing to find yet shows its match once that loads.
+    transcript = await show();
+    type(search);
+    // A key at a time: its first letters match something the whole query doesn't.
+    for (const key of "thimble") type(key);
+    expect(await selected()).toEqual([undefined, "No matches"]);
+    await transcript.loadContext();
+    expect(await selected()).toEqual(["note 41", "1/1"]);
+  } finally {
+    for (const state of states) state.dispose();
+    ui.stop();
+    await harness.close(context);
+    await cleanup();
+  }
+});
+
 it("keeps API-key login prompts out of chat, editor history and raw terminal output", async () => {
   const value = await setup({ provider: "opencode" });
   const home = join(value.directory, "home");
