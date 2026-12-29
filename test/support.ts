@@ -76,6 +76,7 @@ import {
 import { createClaudeCodeProvider, type ClaudeQuery } from "../src/core/models/claude-code.ts";
 import { openModels } from "../src/core/models/index.ts";
 import { FffFinders } from "../src/core/tools/fff.ts";
+import { createImages } from "../src/core/tools/images.ts";
 import { createPiTools } from "../src/core/tools/pi-tools.ts";
 import { MemoryStore, Vault } from "../src/core/secrets/vault.ts";
 import { createWorkerTools, WorkersDoc } from "../src/core/agents/workers.ts";
@@ -303,6 +304,7 @@ export async function setup(
   const secretStore = new MemoryStore();
   const vault = new Vault(join(directory, "secrets"), { store: secretStore });
   registry.install(createPiTools(resolveSettings({}), finders, vault).extension);
+  registry.install(createImages(directory));
   return { faux, models, registry, reports, directory, agentDir, finders, vault, secretStore };
 }
 

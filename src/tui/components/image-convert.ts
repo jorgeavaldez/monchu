@@ -1,82 +1,46 @@
-/*
-Adapted from Pi packages/coding-agent/src/utils/image-convert.ts.
+/** Images for Kitty terminals, which draw only PNG: any other is converted by Pi's image library in a worker thread. */
+import type { ImageContent } from "@earendil-works/pi-ai";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
+import { getCapabilities } from "@earendil-works/pi-tui";
 
-MIT License
+type Conversion = { png: ImageContent | undefined; done: Promise<void> };
 
-Copyright (c) 2025 Mario Zechner
+let images: ReturnType<typeof createNodePiImages> | undefined;
+const conversions = new WeakMap<ImageContent, Conversion>();
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-*/
-import { compileImages, openImageJob, type ImageJob } from "@earendil-works/pi-images";
-import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "@earendil-works/pi-tui";
-import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-
-/** The longest side the decoder takes: images convert at their own size. */
-const MAX_SIDE = 65_535;
-
-/**
- * Load Pi's image library and return a synchronous PNG transcoder for pi-tui's Kitty image rendering.
- * Returns undefined if the library cannot be loaded.
- */
-async function loadPngTranscoder(): Promise<ImageTranscoder | undefined> {
-  const wasm = createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
-  try {
-    const module = await compileImages(new Uint8Array(await readFile(wasm)));
-    let job: ImageJob | undefined = await openImageJob(module);
-    return (base64Data) => {
-      try {
-        // Stored images are upright already, so there is no orientation to apply.
-        const fitted = job?.fit(Buffer.from(base64Data, "base64"), MAX_SIDE, MAX_SIDE, 1);
-        const png = fitted === undefined ? undefined : job?.png();
-        return png === undefined ? null : Buffer.from(png).toString("base64");
-      } catch {
-        // An image the library traps on (out of memory) closes the job: this one shows as text, the next needs another.
-        job = undefined;
-        void openImageJob(module).then((opened) => {
-          job = opened;
-        });
-        return null;
-      }
-    };
-  } catch {
-    return undefined;
-  }
+async function toPng(image: ImageContent): Promise<ImageContent | undefined> {
+  const processor = await (images ??= createNodePiImages());
+  // Declared as BMP, which no terminal or provider takes: the processor then always makes a PNG, upright, at its size.
+  const png = await processor.prepare(Buffer.from(image.data, "base64"), "image/bmp", {
+    maxWidth: 65_535,
+    maxHeight: 65_535,
+    maxBytes: Infinity,
+  });
+  return png === undefined ? undefined : { type: "image", data: png.data, mimeType: png.mimeType };
 }
 
-let pngTranscoderLoad: Promise<boolean> | undefined;
-let pngTranscoderRegistered = false;
-
 /**
- * On Kitty-protocol terminals, register Pi's image library as pi-tui's image transcoder so non-PNG images render.
- * Loads it once. `onRegistered` runs after registration so callers can re-render images that
- * showed text fallbacks; it is not called if the transcoder was already registered or cannot load.
+ * The image as this terminal draws it. One to convert comes back as it is, which shows as text, and `ready` runs once
+ * its PNG is there to ask for again; it never runs for one that can't be converted.
  */
-export function ensurePngTranscoder(onRegistered: () => void): void {
-  if (pngTranscoderRegistered || getCapabilities().images !== "kitty") return;
-  pngTranscoderLoad ??= loadPngTranscoder().then((transcoder) => {
-    if (!transcoder) return false;
-    setImageTranscoder(transcoder);
-    pngTranscoderRegistered = true;
-    return true;
+export function drawable(image: ImageContent, ready: () => void): ImageContent {
+  if (image.mimeType === "image/png" || getCapabilities().images !== "kitty") return image;
+  let conversion = conversions.get(image);
+  if (conversion === undefined) {
+    const started: Conversion = { png: undefined, done: Promise.resolve() };
+    started.done = toPng(image).then(
+      (png) => {
+        started.png = png;
+      },
+      () => {},
+    );
+    conversions.set(image, started);
+    conversion = started;
+  }
+  const { png, done } = conversion;
+  if (png !== undefined) return png;
+  void done.then(() => {
+    if (conversion.png !== undefined) ready();
   });
-  void pngTranscoderLoad.then((registered) => {
-    if (registered) onRegistered();
-  });
+  return image;
 }

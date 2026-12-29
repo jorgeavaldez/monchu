@@ -1,6 +1,7 @@
 import { createProvider, fauxAssistantMessage, type Message } from "@earendil-works/pi-ai";
-import type { ConversationView } from "@earendil-works/pi-durable";
+import type { ConversationView, EntryRecord } from "@earendil-works/pi-durable";
 import { getImageDimensions } from "@earendil-works/pi-tui";
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,6 +32,7 @@ import {
   writePng,
   viewState,
 } from "./support.ts";
+import { encodePng } from "../scripts/png.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 afterEach(cleanup);
@@ -179,6 +181,32 @@ describe("attachments", () => {
       const size = getImageDimensions(thumbnail.data, thumbnail.mimeType);
       expect((size?.widthPx ?? 0) / (size?.heightPx ?? 1)).toBeCloseTo(2, 1);
 
+      // Transparent stays transparent in a thumbnail; JPEG would show what is hidden under it.
+      const clear = randomBytes(900 * 500 * 4).map((byte, at) => (at % 4 === 3 ? 0 : byte));
+      const hidden = await root.attach("clear.png", encodePng(clear, 900, 500));
+      // Held, so the message after it waits in the queue.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      route(value.faux, async () => {
+        await held;
+        return fauxAssistantMessage("seen");
+      });
+      await root.submit("clear", "placed:2", "followUp", [hidden]);
+      await root.submit("queued", "placed:3", "followUp", [file]);
+      await waitFor(() => presentation(following.value).queue.length === 1);
+      const queued = await root.viewState();
+      expect(queued.value).toEqual(following.value);
+      expect(JSON.stringify(following.value).length).toBeLessThan(100_000);
+      release();
+      await waitFor(() => sentImages(following.value.entries).length === 3);
+      await waitFor(() => !presentation(following.value).busy);
+      const clearPlace = placeOf(sentImages(following.value.entries)[1] ?? light);
+      const shown = await root.image(clearPlace ?? place, true);
+      expect(shown.mimeType).toBe("image/png");
+      // The header's color type: RGB with alpha.
+      expect(Buffer.from(shown.data, "base64")[25]).toBe(6);
+      queued.dispose();
+
       // Another root can't reach into this one, and a place that holds no image is refused.
       const other = page.client.root(await page.client.createRoot("placed:other"));
       await expect(other.image(place, false)).rejects.toThrow("No such image");
@@ -189,12 +217,17 @@ describe("attachments", () => {
       await waitFor(() => sentImages(following.value.entries).length === 0);
       const [marker] = following.value.entries;
       const earlier = await root.history(marker?.id ?? 0);
-      expect(sentImages(earlier.entries)).toEqual([light]);
-      // With its bytes, this image fills a page of its own.
-      const last = await whole.history(marker?.id ?? 0);
-      expect(last.more).toBe(true);
-      const before = await whole.history(last.entries[0]?.id ?? 0);
-      expect(sentImages(before.entries)).toEqual([stored]);
+      expect(sentImages(earlier.entries)).toHaveLength(3);
+      expect(sentImages(earlier.entries)[0]).toEqual(light);
+      // With their bytes, images fill pages of their own.
+      const entries: EntryRecord[] = [];
+      for (let next = marker?.id ?? 0, more = true; more;) {
+        const last = await whole.history(next);
+        entries.unshift(...last.entries);
+        next = last.entries[0]?.id ?? 0;
+        more = last.more;
+      }
+      expect(sentImages(entries)[0]).toEqual(stored);
       for (const view of [following, opened, terminalView]) view.dispose();
     } finally {
       await page.close();

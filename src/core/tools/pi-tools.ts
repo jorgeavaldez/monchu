@@ -10,7 +10,7 @@ import type { Settings } from "../config.ts";
 import { injectSecrets, redacting } from "../secrets/tool.ts";
 import type { Vault } from "../secrets/vault.ts";
 import { createFffTools, type FffFinders } from "./fff.ts";
-import { fitToolImages, imageBudget, images } from "./images.ts";
+import { images } from "./images.ts";
 
 /**
  * pi-fff 0.11.0's promptSnippet and promptGuidelines (MIT, see src/fff.ts), which Pi puts in the system prompt.
@@ -117,8 +117,6 @@ export function createPiTools(settings: Settings, finders: FffFinders, vault: Va
       name: "monchu.pi-tools",
       tools: tools.filter(({ name }) => defaults.includes(name)),
       sections: [section("search_tools", () => searchPrompt, { tag: false })],
-      // Fitted first: the budget counts what the conversation will hold.
-      hooks: [fitToolImages(), ...imageBudget()],
     }),
     warnings,
   };

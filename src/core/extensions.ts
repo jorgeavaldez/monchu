@@ -16,6 +16,7 @@ import { createJobs } from "./jobs.ts";
 import { loadMcpConfig } from "./mcp/config.ts";
 import { createMcpTools } from "./mcp/tools.ts";
 import { createCodemode } from "./tools/codemode.ts";
+import { createImages } from "./tools/images.ts";
 import { createPiTools } from "./tools/pi-tools.ts";
 import { createRedaction, createSecrets } from "./secrets/tool.ts";
 import { createPluginSections, reservedTasks } from "./plugins.ts";
@@ -98,6 +99,7 @@ export async function build(inputs: BuildInputs): Promise<Build> {
     ...search.groups,
     createPluginSections(plugins.sections),
     ...plugins.attached,
+    createImages(inputs.home),
     // Last of all: what a home plugin made of a result is redacted too.
     createRedaction(inputs.vault),
   ];

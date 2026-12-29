@@ -322,7 +322,7 @@ export class Front implements RootClient {
       undefined,
       context,
     );
-    return storedImage(found.items[0], index, thumbnail);
+    return storedImage(this.host.home, found.items[0], index, thumbnail);
   }
 
   /** The same view as an exact-frame watch with its delta ops, for remote clients; marks the root seen while it runs. */

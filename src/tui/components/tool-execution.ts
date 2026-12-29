@@ -46,7 +46,7 @@ import {
   type ToolRenderers,
 } from "../renderers/types.ts";
 import { formatToolCallWithArgs, getTextOutput } from "../renderers/utils.ts";
-import { ensurePngTranscoder } from "./image-convert.ts";
+import { drawable } from "./image-convert.ts";
 import { theme } from "../theme/theme.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
@@ -279,8 +279,12 @@ export class ToolExecutionComponent extends Container {
     if (this.result) {
       const imageBlocks = this.result.content.filter((c) => c.type === "image");
       const caps = getCapabilities();
-      for (const img of imageBlocks) {
-        if (caps.images && this.showImages && img.data && img.mimeType) {
+      for (const block of imageBlocks) {
+        if (caps.images && this.showImages && block.data && block.mimeType) {
+          const img = drawable(block, () => {
+            this.invalidate();
+            this.ui.requestRender();
+          });
           const spacer = new Spacer(1);
           this.addChild(spacer);
           this.imageSpacers.push(spacer);
@@ -304,12 +308,6 @@ export class ToolExecutionComponent extends Container {
                   { fallbackColor: (s: string) => theme.fg("toolOutput", s) },
                   { maxWidthCells: source.widthCells },
                 );
-          if (source.mimeType !== "image/png") {
-            ensurePngTranscoder(() => {
-              this.invalidate();
-              this.ui.requestRender();
-            });
-          }
           this.imageComponents.push(imageComponent);
           this.imageSources.push(source);
           this.addChild(imageComponent);

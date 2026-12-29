@@ -131,8 +131,8 @@ type ObserveView = (
 ) => Promise<Observation<ConversationView>>;
 
 /**
- * `observe`, its views' images as their places. A change that leaves the entries alone, as a streaming reply does, goes
- * on as it came; one to the entries goes as the changes between the views without images, whose unchanged entries are
+ * `observe`, its views' images as their places. A change that touches no images, as a streaming reply does, goes on as
+ * it came; one to the entries or the queue goes as the changes between the views without images, whose unchanged entries are
  * the same objects.
  */
 function withPlacedImages(observe: ObserveView): ObserveView {
@@ -144,10 +144,16 @@ function withPlacedImages(observe: ObserveView): ObserveView {
           if (call.kind === "failed") return observer.advance(call, at);
           const value = placeViewImages(call.value);
           const whole = last === undefined || call.ops.some(([kind]) => kind === "r");
-          const entries = call.ops.some(([, path]) => Array.isArray(path) && path[0] === "entries");
+          // Images are in the entries and in the queue.
+          const images = call.ops.some(
+            ([, path]) =>
+              Array.isArray(path) &&
+              (path[0] === "entries" ||
+                (path[0] === "docs" && (path.length < 2 || path[1] === "pi.inbox"))),
+          );
           const ops = whole
             ? [["r", wire(value)] as const]
-            : entries
+            : images
               ? diffRevisions(wire(last), wire(value))
               : call.ops;
           last = value;

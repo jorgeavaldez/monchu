@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { Build, BuildInputs } from "./build.ts";
 import { build as buildExtensions } from "./extensions.ts";
 import { FffFinders } from "./tools/fff.ts";
+import { IMAGES } from "./tools/images.ts";
 import type { ClaudeTools } from "./tools/tool-search.ts";
 import { HomeCheck } from "./home-check.ts";
 import { autoCompactCommand } from "./context-cap.ts";
@@ -252,10 +253,12 @@ export class Extensions {
       const extension = owned.has(name) ? undefined : this.registry.snapshot().extension(name);
       if (extension !== undefined) this.registry.uninstall(extension);
     }
-    // An install replaces an extension in its place and adds a new one last: the redaction must stay behind a plugin that
-    // is new in this build.
-    const redaction = this.registry.snapshot().extension(REDACTION);
-    if (redaction !== undefined) this.registry.uninstall(redaction);
+    // An install replaces an extension in its place and adds a new one last: what a result goes through after the
+    // plugins must stay behind one that is new in this build.
+    for (const name of [IMAGES, REDACTION]) {
+      const last = this.registry.snapshot().extension(name);
+      if (last !== undefined) this.registry.uninstall(last);
+    }
     for (const extension of build.extensions) this.registry.install(extension);
     this.current = build;
     this.plugins.settle(build.plugins);

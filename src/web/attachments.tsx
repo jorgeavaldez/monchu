@@ -302,7 +302,8 @@ function Thumbnail(props: { image: ImageContent; name: string }) {
         near.disconnect();
         void load(true);
       },
-      { rootMargin: "100% 0px" },
+      // The transcript scrolls in its own box, so the margin is that box's.
+      { root: box.current.closest(".transcript"), rootMargin: "100% 0px" },
     );
     near.observe(box.current);
     return () => near.disconnect();
@@ -317,10 +318,8 @@ function Thumbnail(props: { image: ImageContent; name: string }) {
       aria-expanded={open.value}
       aria-busy={source === undefined && !failed.value}
       onClick={() => {
-        if (small.value === undefined) {
-          if (failed.value) void load(true);
-          return;
-        }
+        if (failed.value) return void load(small.value === undefined);
+        if (small.value === undefined) return;
         open.value = !open.value;
         if (open.value && whole.value === undefined && place !== undefined) void load(false);
       }}
