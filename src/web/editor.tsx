@@ -289,7 +289,8 @@ export function Editor() {
             sheetOpen !== undefined
               ? sheetOpen.kind
               : picking !== undefined
-                ? picking.title
+                ? // The box says what a pick will do once its toggle is on.
+                  ((second.value ? picking.alternate : undefined) ?? picking.title)
                 : linkError.value !== undefined
                   ? `not connected · ${linkError.value}`
                   : connection.value === "gone"

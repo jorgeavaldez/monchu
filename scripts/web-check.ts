@@ -1010,14 +1010,25 @@ async function pickLayout(word: string, alternate?: string): Promise<void> {
       (await page(`${button}?.getAttribute("aria-pressed")`)) === "false",
       "default toggle starts pressed",
     );
+    // What a person sees of the toggle: its colors, and what the box says a pick will do.
+    const drawn = `(() => { const { backgroundColor, color } = getComputedStyle(${button}); return [backgroundColor, color, document.querySelector(".editor .line textarea").placeholder].join("|"); })()`;
+    const off = text(await page(drawn));
     await tap(button);
     check(
       (await page(`${button}.getAttribute("aria-pressed")`)) === "true",
       "default toggle didn't press",
     );
+    const on = text(await page(drawn));
+    const [offBack, offInk] = off.split("|");
+    const [onBack, onInk, says] = on.split("|");
+    check(
+      onBack !== offBack && onInk !== offInk && says === alternate,
+      `a pressed default toggle doesn't show it: ${off} then ${on}`,
+    );
     await tap(button);
     check(
-      (await page(`${button}.getAttribute("aria-pressed")`)) === "false",
+      (await page(`${button}.getAttribute("aria-pressed")`)) === "false" &&
+        text(await page(drawn)) === off,
       "default toggle didn't release",
     );
   }
@@ -1941,7 +1952,21 @@ async function journeys(
       (await page(`document.querySelector("textarea").value`)) === "",
       "the draft didn't come back after the picker",
     );
-    return "picker opened without a key bar, filtered, and closed";
+    // A pick with the toggle on is the front's default from then on; the last one puts the scripted front back.
+    for (const model of ["faux/worker", "faux/front"]) {
+      await pickCommand("/model");
+      await tap(`document.querySelector(${JSON.stringify(lineButton("save as front default"))})`);
+      if (model === "faux/worker") await capture("model-default", home, origin);
+      await tap(
+        `[...document.querySelectorAll(".pick [role=option]")].find((row) => row.textContent.includes(${JSON.stringify(model)}))`,
+      );
+      await browser(
+        "wait",
+        "--fn",
+        `[...document.querySelectorAll(".notice")].some((item) => item.textContent.includes(${JSON.stringify(`${model} · saved as front default`)}))`,
+      );
+    }
+    return "picker opened without a key bar, filtered, and closed; its toggle shows when it is on and saves the default";
   });
 
   await journey(

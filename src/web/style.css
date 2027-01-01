@@ -1478,6 +1478,10 @@ p.offer {
 .editor .line > button {
   border-left: 1px solid var(--line);
 }
+.editor .line > button[aria-pressed="true"] {
+  background: var(--fg);
+  color: var(--bg);
+}
 .editor .line > button:first-child {
   border-left: none;
   border-right: 1px solid var(--line);
